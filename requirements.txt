@@ -3,7 +3,9 @@ streamlit
 pypdf
 requests
 
+# Phase 2 dependencies
+sentence-transformers
+
 # Future phase dependencies (uncomment when needed)
 # pandas
-# sentence-transformers
 # python-dotenv
