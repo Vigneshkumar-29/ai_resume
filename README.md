@@ -31,6 +31,23 @@ A privacy-first, beginner-friendly Generative AI application built with **Python
 - Exports both **individual** and **combined multi-resume comparison** reports in Markdown (`.md`) and JSON (`.json`) in memory (`utils/report_generator.py`).
 - Tracks session-only analysis history with one-click restore and clear controls.
 
+## Screenshots
+
+### 1. Multi-Resume Upload & Dashboard Overview
+Upload 1 to 5 PDF resumes at once with live Ollama status detection, extracted page/word counts, and an active-resume selector.
+
+![Multi-Resume Upload & Dashboard Overview](assets/screenshot_dashboard_upload.jpg)
+
+### 2. Candidate Ranking Leaderboard & Score Comparison
+Compare multiple resumes side by side against a target job description using required skill coverage, Sentence Transformers semantic similarity, and missing skill summaries.
+
+![Candidate Ranking Leaderboard & Score Comparison](assets/screenshot_candidate_leaderboard.png)
+
+### 3. Experience Relevance & Actionable Recommendations
+Inspect AI-generated alignment explanations, relevant resume highlights, and honest gap-bridging recommendations grounded strictly in the candidate's resume.
+
+![Experience Relevance & Actionable Recommendations](assets/screenshot_experience_relevance.png)
+
 ## System Architecture
 
 ```text
@@ -61,6 +78,9 @@ ai_resume/
 │   ├── resume_improver.py      # Honest bullet rewrites, summaries & keyword advice
 │   └── report_generator.py     # In-memory Markdown & JSON report builder
 ├── assets/
+│   ├── screenshot_dashboard_upload.jpg
+│   ├── screenshot_candidate_leaderboard.png
+│   └── screenshot_experience_relevance.png
 ├── requirements.txt
 ├── README.md
 ├── PROJECT_SPEC.md
