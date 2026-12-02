@@ -1,5 +1,7 @@
 """Skill extraction helpers for resumes and job descriptions (Phase 2)."""
 
+from typing import Any
+
 from utils.resume_analyzer import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
@@ -23,12 +25,24 @@ class SkillExtractionError(Exception):
     """Raised when skill extraction fails or receives invalid input."""
 
 
-def deduplicate_skills(skills: list[str]) -> list[str]:
+def deduplicate_skills(skills: Any) -> list[str]:
     """Return unique non-empty skills preserving first-seen casing and order."""
+    if skills is None:
+        return []
+    if isinstance(skills, str):
+        items: list[Any] = [part.strip() for part in skills.split(",")]
+    elif isinstance(skills, list):
+        items = skills
+    else:
+        return []
+
     seen: set[str] = set()
     unique_skills: list[str] = []
-    for raw in skills:
-        skill = str(raw).strip()
+    for raw in items:
+        if isinstance(raw, dict):
+            skill = str(raw.get("name") or raw.get("skill") or "").strip()
+        else:
+            skill = str(raw).strip() if raw is not None else ""
         if not skill:
             continue
         key = skill.casefold()
@@ -42,7 +56,7 @@ def extract_resume_skills(
     resume_text: str,
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
-    timeout: int = 120,
+    timeout: int = 180,
 ) -> dict[str, list[str]]:
     """Extract technical and soft skills explicitly present in a resume."""
     if not resume_text or not resume_text.strip():
@@ -75,6 +89,7 @@ Resume text:
             model=model,
             timeout=timeout,
             temperature=0.1,
+            num_predict=500,
         )
     except ResumeAnalysisError as exc:
         raise SkillExtractionError(str(exc)) from exc
@@ -89,7 +104,7 @@ def extract_job_skills(
     job_description: str,
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
-    timeout: int = 120,
+    timeout: int = 180,
 ) -> dict[str, list[str]]:
     """Extract required and preferred skills from a job description."""
     cleaned_jd = (job_description or "").strip()
@@ -127,6 +142,7 @@ Job description:
             model=model,
             timeout=timeout,
             temperature=0.1,
+            num_predict=500,
         )
     except ResumeAnalysisError as exc:
         raise SkillExtractionError(str(exc)) from exc

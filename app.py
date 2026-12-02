@@ -299,6 +299,9 @@ def _render_sidebar() -> bool:
             f"Privacy: All processing stays local (`{DEFAULT_OLLAMA_URL}` + local "
             "Sentence Transformers). No paid APIs or resume logging."
         )
+        st.caption(
+            "Note: On CPU-only systems, local Llama 3.1 analysis typically takes 30–120 seconds."
+        )
 
     return is_ready
 
@@ -448,12 +451,12 @@ def _render_job_match_results(match_result: dict[str, Any]) -> None:
     with vis_col2:
         st.markdown("**Required Skills Breakdown**")
         st.bar_chart(
-            {
-                "Skill Count": {
-                    "Matching Skills": matched_count,
-                    "Missing Skills": missing_count,
-                }
-            },
+            [
+                {"Category": "Matching Skills", "Skill Count": matched_count},
+                {"Category": "Missing Skills", "Skill Count": missing_count},
+            ],
+            x="Category",
+            y="Skill Count",
             color="#2563EB",
             height=200,
         )
@@ -759,9 +762,11 @@ def _render_resume_analysis_tab(
             progress_bar.empty()
             st.error(str(exc))
             return
-        except Exception:
+        except Exception as exc:
             progress_bar.empty()
-            st.error("An unexpected error occurred during AI resume analysis.")
+            st.error(
+                f"An unexpected error occurred during AI resume analysis ({type(exc).__name__}: {exc})."
+            )
             return
 
     if "analysis_result" in st.session_state:
@@ -808,8 +813,8 @@ def _render_job_matching_tab(
         cached_skills: list[str] | None = None
         if "analysis_result" in st.session_state:
             existing = st.session_state["analysis_result"]
-            combined = existing.get("technical_skills", []) + existing.get(
-                "soft_skills", []
+            combined = (existing.get("technical_skills") or []) + (
+                existing.get("soft_skills") or []
             )
             if combined:
                 cached_skills = combined
@@ -818,9 +823,6 @@ def _render_job_matching_tab(
             0, text="Extracting skills from resume and job description..."
         )
         try:
-            progress_bar.progress(
-                35, text="Computing semantic similarity and skill match..."
-            )
             with st.spinner(
                 "Matching resume against job description (Llama 3.1 + Sentence Transformers)..."
             ):
@@ -828,6 +830,9 @@ def _render_job_matching_tab(
                     resume_text=extraction.text,
                     job_description=job_description,
                     cached_resume_skills=cached_skills,
+                    progress_callback=lambda pct, msg: progress_bar.progress(
+                        pct, text=msg
+                    ),
                 )
             progress_bar.progress(100, text="Job matching complete.")
             st.session_state["shared_job_description"] = job_description
@@ -839,9 +844,11 @@ def _render_job_matching_tab(
             progress_bar.empty()
             st.error(str(exc))
             return
-        except Exception:
+        except Exception as exc:
             progress_bar.empty()
-            st.error("An unexpected error occurred during job description matching.")
+            st.error(
+                f"An unexpected error occurred during job description matching ({type(exc).__name__}: {exc})."
+            )
             return
 
     if "job_match_result" in st.session_state:
@@ -884,8 +891,8 @@ def _render_ats_analysis_tab(
         cached_skills: list[str] | None = None
         if "analysis_result" in st.session_state:
             existing = st.session_state["analysis_result"]
-            cached_skills = existing.get("technical_skills", []) + existing.get(
-                "soft_skills", []
+            cached_skills = (existing.get("technical_skills") or []) + (
+                existing.get("soft_skills") or []
             )
 
         cached_jd_skills: dict[str, list[str]] | None = None
@@ -927,9 +934,11 @@ def _render_ats_analysis_tab(
             progress_bar.empty()
             st.error(str(exc))
             return
-        except Exception:
+        except Exception as exc:
             progress_bar.empty()
-            st.error("An unexpected error occurred during ATS analysis.")
+            st.error(
+                f"An unexpected error occurred during ATS analysis ({type(exc).__name__}: {exc})."
+            )
             return
 
     if "ats_result" in st.session_state:
@@ -1016,9 +1025,11 @@ def _render_improvement_tab(
             progress_bar.empty()
             st.error(str(exc))
             return
-        except Exception:
+        except Exception as exc:
             progress_bar.empty()
-            st.error("An unexpected error occurred while generating improvements.")
+            st.error(
+                f"An unexpected error occurred while generating improvements ({type(exc).__name__}: {exc})."
+            )
             return
 
     if "improvement_result" in st.session_state:

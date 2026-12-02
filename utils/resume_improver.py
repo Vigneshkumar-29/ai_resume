@@ -168,7 +168,7 @@ def generate_resume_improvements(
     missing_keywords: list[str] | None = None,
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
-    timeout: int = 240,
+    timeout: int = 180,
 ) -> dict[str, Any]:
     """Generate truthful bullet rewrites, summaries, and keyword suggestions via Ollama."""
     if not resume_text or not resume_text.strip():
@@ -196,15 +196,17 @@ def generate_resume_improvements(
             model=model,
             timeout=timeout,
             temperature=0.25,
+            num_predict=1000,
         )
     except ResumeAnalysisError as exc:
         raise ResumeImprovementError(str(exc)) from exc
 
-    recommendations = [
-        str(item).strip()
-        for item in parsed.get("actionable_recommendations", [])
-        if str(item).strip()
-    ]
+    raw_recs = parsed.get("actionable_recommendations")
+    recommendations = (
+        [str(item).strip() for item in raw_recs if str(item).strip()]
+        if isinstance(raw_recs, list)
+        else []
+    )
 
     return {
         "bullet_rewrites": _normalize_rewrites(parsed.get("bullet_rewrites")),

@@ -3,13 +3,14 @@
 import json
 import os
 import re
+import time
 from typing import Any
 
 import requests
 
 DEFAULT_OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:latest")
-MAX_RESUME_CHARS = 24000
+MAX_RESUME_CHARS = 10000
 
 SYSTEM_PROMPT = (
     "You are an objective, helpful career and resume analyst. "
@@ -164,11 +165,12 @@ def call_ollama_json(
     user_prompt: str,
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
-    timeout: int = 240,
+    timeout: int = 180,
     temperature: float = 0.2,
-    num_predict: int = 900,
+    num_predict: int = 700,
+    max_total_seconds: int = 600,
 ) -> dict[str, Any]:
-    """Send a chat request to Ollama's local REST API and parse its JSON response."""
+    """Stream a chat request from Ollama's local REST API and parse its JSON response."""
     endpoint = f"{base_url.rstrip('/')}/api/chat"
     payload = {
         "model": model,
@@ -176,13 +178,59 @@ def call_ollama_json(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "stream": False,
+        "stream": True,
         "format": "json",
+        "keep_alive": "10m",
         "options": {"temperature": temperature, "num_predict": num_predict},
     }
 
+    chunks: list[str] = []
+    started_at = time.monotonic()
+
     try:
-        response = requests.post(endpoint, json=payload, timeout=timeout)
+        with requests.post(
+            endpoint,
+            json=payload,
+            stream=True,
+            timeout=(10, timeout),
+        ) as response:
+            if response.status_code == 404:
+                raise ResumeAnalysisError(
+                    f"Model '{model}' was not found in Ollama. Run: ollama pull {model}"
+                )
+
+            if not response.ok:
+                raise ResumeAnalysisError(
+                    f"Ollama returned HTTP {response.status_code} during local AI processing."
+                )
+
+            for line in response.iter_lines(decode_unicode=True):
+                if time.monotonic() - started_at > max_total_seconds:
+                    raise ResumeAnalysisError(
+                        "Local AI generation exceeded the maximum allowed time. Please try again."
+                    )
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                if "error" in event:
+                    raise ResumeAnalysisError(
+                        f"Ollama error: {event['error']}"
+                    )
+
+                msg = event.get("message")
+                if isinstance(msg, dict) and msg.get("content"):
+                    chunks.append(str(msg["content"]))
+                elif event.get("response"):
+                    chunks.append(str(event["response"]))
+
+                if event.get("done"):
+                    break
+    except ResumeAnalysisError:
+        raise
     except requests.ConnectionError as exc:
         raise ResumeAnalysisError(
             f"Could not connect to Ollama at {base_url}. "
@@ -190,37 +238,14 @@ def call_ollama_json(
         ) from exc
     except requests.Timeout as exc:
         raise ResumeAnalysisError(
-            "The local AI model took too long to respond. Please try again."
+            "The local AI model timed out waiting for tokens. Please try again."
         ) from exc
     except requests.RequestException as exc:
         raise ResumeAnalysisError(
             "An error occurred while communicating with the local Ollama server."
         ) from exc
 
-    if response.status_code == 404:
-        raise ResumeAnalysisError(
-            f"Model '{model}' was not found in Ollama. Run: ollama pull {model}"
-        )
-
-    if not response.ok:
-        raise ResumeAnalysisError(
-            f"Ollama returned HTTP {response.status_code} during local AI processing."
-        )
-
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise ResumeAnalysisError(
-            "Received an invalid JSON payload from the Ollama server."
-        ) from exc
-
-    raw_content = ""
-    if isinstance(data.get("message"), dict):
-        raw_content = str(data["message"].get("content", ""))
-    elif "response" in data:
-        raw_content = str(data.get("response", ""))
-
-    return parse_json_response(raw_content)
+    return parse_json_response("".join(chunks))
 
 
 def parse_analysis_response(raw_response: str) -> dict[str, Any]:
@@ -262,7 +287,7 @@ def analyze_resume(
     resume_text: str,
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
-    timeout: int = 120,
+    timeout: int = 180,
 ) -> dict[str, Any]:
     """Send extracted resume text to the local Ollama REST API and return structured analysis."""
     if not resume_text or not resume_text.strip():
@@ -275,5 +300,6 @@ def analyze_resume(
         model=model,
         timeout=timeout,
         temperature=0.2,
+        num_predict=1000,
     )
     return parse_analysis_response(json.dumps(parsed))

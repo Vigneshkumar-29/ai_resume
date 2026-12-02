@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 import re
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
@@ -130,9 +130,18 @@ def _compare_skill_group(
     missing_skills: list[str] = []
 
     if unmatched_targets and resume_skills and model is not None:
-        resume_embs = model.encode(resume_skills, normalize_embeddings=True)
-        target_embs = model.encode(unmatched_targets, normalize_embeddings=True)
-        sim_matrix = np.matmul(target_embs, resume_embs.T)
+        try:
+            resume_embs = np.atleast_2d(
+                model.encode(resume_skills, normalize_embeddings=True)
+            )
+            target_embs = np.atleast_2d(
+                model.encode(unmatched_targets, normalize_embeddings=True)
+            )
+            sim_matrix = np.matmul(target_embs, resume_embs.T)
+        except Exception as exc:
+            raise JobMatchError(
+                f"Failed while comparing skill embeddings: {exc}"
+            ) from exc
 
         for idx, target in enumerate(unmatched_targets):
             best_idx = int(np.argmax(sim_matrix[idx]))
@@ -213,7 +222,7 @@ def explain_experience_relevance(
     missing_skills: list[str],
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
-    timeout: int = 120,
+    timeout: int = 180,
 ) -> dict[str, Any]:
     """Use local Llama 3.1 to explain how the candidate's experience aligns with the JD."""
     trimmed_resume = resume_text.strip()[:MAX_RESUME_CHARS]
@@ -253,24 +262,27 @@ Job description:
             model=model,
             timeout=timeout,
             temperature=0.2,
+            num_predict=550,
         )
     except ResumeAnalysisError as exc:
         raise JobMatchError(str(exc)) from exc
 
     relevance = (
-        str(parsed.get("experience_relevance", "")).strip()
+        str(parsed.get("experience_relevance") or "").strip()
         or "Experience relevance could not be summarized."
     )
-    highlights = [
-        str(item).strip()
-        for item in parsed.get("relevant_highlights", [])
-        if str(item).strip()
-    ]
-    recommendations = [
-        str(item).strip()
-        for item in parsed.get("recommendations", [])
-        if str(item).strip()
-    ]
+    raw_highlights = parsed.get("relevant_highlights")
+    highlights = (
+        [str(item).strip() for item in raw_highlights if str(item).strip()]
+        if isinstance(raw_highlights, list)
+        else []
+    )
+    raw_recs = parsed.get("recommendations")
+    recommendations = (
+        [str(item).strip() for item in raw_recs if str(item).strip()]
+        if isinstance(raw_recs, list)
+        else []
+    )
 
     return {
         "experience_relevance": relevance,
@@ -286,6 +298,7 @@ def match_resume_to_job(
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
     embedding_model_name: str = DEFAULT_EMBEDDING_MODEL,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Run full Phase 2 resume-to-job matching and semantic similarity analysis."""
     if not resume_text or not resume_text.strip():
@@ -297,10 +310,15 @@ def match_resume_to_job(
             "Please paste a valid job description (at least 20 characters)."
         )
 
+    def _notify(pct: int, msg: str) -> None:
+        if progress_callback is not None:
+            progress_callback(pct, msg)
+
     try:
         if cached_resume_skills is not None:
             resume_skills = deduplicate_skills(cached_resume_skills)
         else:
+            _notify(15, "Extracting skills from your resume with Llama 3.1...")
             extracted_resume = extract_resume_skills(
                 resume_text, base_url=base_url, model=model
             )
@@ -308,6 +326,7 @@ def match_resume_to_job(
                 extracted_resume["technical_skills"] + extracted_resume["soft_skills"]
             )
 
+        _notify(40, "Extracting required skills from job description...")
         jd_skills = extract_job_skills(cleaned_jd, base_url=base_url, model=model)
     except SkillExtractionError as exc:
         raise JobMatchError(str(exc)) from exc
@@ -317,6 +336,7 @@ def match_resume_to_job(
     )
     preferred_skills = jd_skills["preferred_skills"]
 
+    _notify(65, "Computing Sentence Transformers semantic similarity...")
     semantic_similarity = compute_semantic_similarity(
         resume_text, cleaned_jd, model_name=embedding_model_name
     )
@@ -326,6 +346,7 @@ def match_resume_to_job(
         preferred_skills=preferred_skills,
         model_name=embedding_model_name,
     )
+    _notify(80, "Evaluating experience relevance with Llama 3.1...")
     relevance = explain_experience_relevance(
         resume_text=resume_text,
         job_description=cleaned_jd,
