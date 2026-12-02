@@ -164,8 +164,9 @@ def call_ollama_json(
     user_prompt: str,
     base_url: str = DEFAULT_OLLAMA_URL,
     model: str = DEFAULT_OLLAMA_MODEL,
-    timeout: int = 120,
+    timeout: int = 240,
     temperature: float = 0.2,
+    num_predict: int = 900,
 ) -> dict[str, Any]:
     """Send a chat request to Ollama's local REST API and parse its JSON response."""
     endpoint = f"{base_url.rstrip('/')}/api/chat"
@@ -177,7 +178,7 @@ def call_ollama_json(
         ],
         "stream": False,
         "format": "json",
-        "options": {"temperature": temperature},
+        "options": {"temperature": temperature, "num_predict": num_predict},
     }
 
     try:

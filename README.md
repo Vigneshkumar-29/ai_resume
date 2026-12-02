@@ -1,41 +1,62 @@
 # AI Resume Analyzer
 
-A beginner-friendly Generative AI application built with **Python**, **Streamlit**, **PyPDF**, **Sentence Transformers**, and a locally hosted **Llama 3.1** model via **Ollama**.
+A privacy-first, beginner-friendly Generative AI application built with **Python**, **Streamlit**, **PyPDF**, **Sentence Transformers**, and a locally hosted **Llama 3.1** model via **Ollama**.
 
-> **Current Status:** **Phase 1 (Basic Resume Analyzer)**, **Phase 2 (Resume and Job Matching)**, and **Phase 3 (ATS Analysis)** implemented and verified.
+> **Status:** Complete (Phases 1–5 implemented and verified).
 
-## Implemented Features
+## Key Features
 
-### Phase 1 – Basic Resume Analyzer
-- **PDF Upload & Validation:** Accepts text-based `.pdf` files up to 5 MB, checks valid PDF headers, and handles empty, invalid, encrypted, or image-only PDFs gracefully (`utils/pdf_reader.py`).
-- **PDF Text Extraction:** Extracts and cleans readable text across all pages using `pypdf`.
-- **Local AI Resume Analysis:** Connects to the local Ollama REST API (`http://localhost:11434`) using `llama3.1:latest` via `requests` (`utils/resume_analyzer.py`).
-- **Structured Dashboard Output:** Displays candidate summary, extracted candidate info (name, education, work experience, projects, certifications), technical and soft skills, project evaluations, strengths, and improvement suggestions (`app.py`).
+### 1. Resume Upload & AI Analysis (Phase 1)
+- Accepts text-based `.pdf` resumes up to 5 MB with header, empty-file, encryption, and unreadable-text validation (`utils/pdf_reader.py`).
+- Extracts candidate information (name, education, work experience, projects, certifications), technical/soft skills, project evaluations, strengths, and improvement suggestions using local Llama 3.1 (`utils/resume_analyzer.py`).
 
-### Phase 2 – Resume and Job Matching
-- **Skill Extraction:** Extracts technical/soft skills from resumes and required/preferred skills from job descriptions (`utils/skill_extractor.py`).
-- **Skill Comparison:** Identifies exact and close semantic skill matches as well as missing skills (`utils/job_matcher.py`).
-- **Semantic Similarity:** Computes contextual similarity between the resume and job description locally using Sentence Transformers (`all-MiniLM-L6-V2`).
-- **Experience Relevance:** Uses local Llama 3.1 to explain how the candidate's actual experience aligns with the job description and suggest honest next steps.
+### 2. Resume & Job Description Matching (Phase 2)
+- Extracts technical and soft skills from both the resume and target job description (`utils/skill_extractor.py`).
+- Compares exact and close semantic skill matches vs. missing skills and computes contextual resume-to-JD similarity via Sentence Transformers (`all-MiniLM-L6-V2`) (`utils/job_matcher.py`).
+- Explains how the candidate's actual projects and experience align with the job description without inventing qualifications.
 
-### Phase 3 – ATS Analysis
-- **Section Detection:** Checks for standard resume sections (Contact Information, Summary/Profile, Education, Skills, Experience/Projects) and reports missing sections (`utils/ats_analyzer.py`).
-- **Formatting & Structure Review:** Evaluates word count, page count, bullet usage, PDF glyph/encoding cleanliness, and measurable impact.
-- **Keyword Matching:** Matches extracted job description keywords and skills (or evaluates action verbs in general mode).
-- **Transparent Scoring:** Computes a clear 100-point educational score breakdown explaining exact points earned per criterion, with an explicit disclaimer that it is not an actual commercial ATS score.
+### 3. Transparent ATS Readiness Check (Phase 3)
+- Checks standard resume sections, formatting/parseability signals (length, page count, bullets, PDF font/glyph artifacts), and keyword coverage (`utils/ats_analyzer.py`).
+- Produces a transparent 100-point educational rubric breakdown with an explicit disclaimer that it is not an actual score from any commercial ATS platform.
+
+### 4. Resume Improvement Assistant (Phase 4)
+- Rewrites weak or user-selected bullet points with stronger action verbs while preserving factual accuracy (`utils/resume_improver.py`).
+- Generates tailored professional summary drafts, technical keyword guidance, and actionable recommendations.
+
+### 5. Reports, Session History & Polished Dashboard (Phase 5)
+- Enforces a crisp light-mode dashboard theme with blue accents (`.streamlit/config.toml` + `app.py`).
+- Exports combined Markdown (`.md`) and JSON (`.json`) analysis reports in memory (`utils/report_generator.py`).
+- Tracks session-only analysis history with one-click restore and clear controls.
+
+## System Architecture
+
+```text
+User (Browser)
+  ↓
+Streamlit Dashboard (app.py)
+  ├── PDF Validation & Extraction (PyPDF → utils/pdf_reader.py)
+  ├── Local LLM Analysis & Improvements (Ollama REST API / Llama 3.1)
+  ├── Skill Extraction & Semantic Similarity (Sentence Transformers)
+  ├── Transparent ATS Diagnostics (Rule-based + Keyword Checks)
+  └── In-Memory Report Export (Markdown / JSON)
+```
 
 ## Project Structure
 
 ```text
 ai_resume/
-├── app.py                  # Streamlit dashboard (Phases 1–3)
+├── .streamlit/
+│   └── config.toml             # Forced light theme with blue accent
+├── app.py                      # Streamlit dashboard (Phases 1–5)
 ├── utils/
 │   ├── __init__.py
-│   ├── pdf_reader.py       # PDF validation & extraction
-│   ├── resume_analyzer.py  # Local Ollama Llama 3.1 client
-│   ├── skill_extractor.py  # Resume & job description skill extraction
-│   ├── job_matcher.py      # Skill comparison & Sentence Transformers similarity
-│   └── ats_analyzer.py     # Transparent ATS section, structure & keyword analysis
+│   ├── pdf_reader.py           # PDF validation & PyPDF extraction
+│   ├── resume_analyzer.py      # Shared Ollama REST client & Phase 1 analyzer
+│   ├── skill_extractor.py      # Resume & job description skill extraction
+│   ├── job_matcher.py          # Skill matching & Sentence Transformers similarity
+│   ├── ats_analyzer.py         # Transparent ATS section, structure & keyword checks
+│   ├── resume_improver.py      # Honest bullet rewrites, summaries & keyword advice
+│   └── report_generator.py     # In-memory Markdown & JSON report builder
 ├── assets/
 ├── requirements.txt
 ├── README.md
@@ -47,11 +68,10 @@ ai_resume/
 ## Local Setup & Run Instructions
 
 ### Prerequisites
-
-- **OS:** Windows 11
+- **OS:** Windows 11 (or macOS / Linux)
 - **Python:** 3.10 or newer
-- **Ollama:** Installed and running locally at `http://localhost:11434`
-- **Model:** `llama3.1:latest` pulled locally:
+- **Ollama:** Running locally at `http://localhost:11434`
+- **Model:** Pull `llama3.1:latest`:
   ```powershell
   ollama pull llama3.1:latest
   ```
@@ -59,7 +79,7 @@ ai_resume/
 ### Installation & Launch
 
 ```powershell
-# 1. Create and activate a virtual environment (optional if packages are installed)
+# 1. Create and activate a virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
@@ -69,14 +89,22 @@ pip install -r requirements.txt
 # 3. (Optional) Copy environment configuration template
 Copy-Item .env.example .env
 
-# 4. Run the Streamlit app
+# 4. Run the application
 streamlit run app.py
 ```
 
+Open `http://localhost:8501` in your browser.
+
+## Troubleshooting
+
+- **Sidebar shows Ollama disconnected:** Ensure the Ollama desktop app or `ollama serve` is running locally on port `11434`, and confirm `llama3.1:latest` is installed (`ollama list`).
+- **Scanned PDF warning:** PyPDF reads selectable text only; export your resume as a text-based PDF rather than a scanned image.
+- **Slow local inference:** Local 8B models take longer on CPU-only hardware; wait for the progress bar to complete (request timeout is set to 240 seconds).
+
 ## Development Roadmap
 
-- [x] **Phase 1:** Basic Resume Analyzer (PDF upload, PyPDF extraction, Ollama Llama 3.1 analysis)
-- [x] **Phase 2:** Resume and Job Matching (skill extraction, matching/missing skills, Sentence Transformers similarity)
-- [x] **Phase 3:** ATS Analysis (keyword matching, missing sections, structure review, transparent score breakdown)
-- [ ] **Phase 4:** Resume Improvement Assistant
-- [ ] **Phase 5:** Final Application Polish & Reporting
+- [x] **Phase 1:** Basic Resume Analyzer
+- [x] **Phase 2:** Resume and Job Matching
+- [x] **Phase 3:** ATS Analysis
+- [x] **Phase 4:** Resume Improvement Assistant
+- [x] **Phase 5:** Final Application Polish, Reports & Documentation
