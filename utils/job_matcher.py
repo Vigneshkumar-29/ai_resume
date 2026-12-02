@@ -299,6 +299,7 @@ def match_resume_to_job(
     model: str = DEFAULT_OLLAMA_MODEL,
     embedding_model_name: str = DEFAULT_EMBEDDING_MODEL,
     progress_callback: Callable[[int, str], None] | None = None,
+    cached_jd_skills: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Run full Phase 2 resume-to-job matching and semantic similarity analysis."""
     if not resume_text or not resume_text.strip():
@@ -326,8 +327,21 @@ def match_resume_to_job(
                 extracted_resume["technical_skills"] + extracted_resume["soft_skills"]
             )
 
-        _notify(40, "Extracting required skills from job description...")
-        jd_skills = extract_job_skills(cleaned_jd, base_url=base_url, model=model)
+        if cached_jd_skills is not None:
+            jd_skills = {
+                "required_technical_skills": deduplicate_skills(
+                    cached_jd_skills.get("required_technical_skills", [])
+                ),
+                "required_soft_skills": deduplicate_skills(
+                    cached_jd_skills.get("required_soft_skills", [])
+                ),
+                "preferred_skills": deduplicate_skills(
+                    cached_jd_skills.get("preferred_skills", [])
+                ),
+            }
+        else:
+            _notify(40, "Extracting required skills from job description...")
+            jd_skills = extract_job_skills(cleaned_jd, base_url=base_url, model=model)
     except SkillExtractionError as exc:
         raise JobMatchError(str(exc)) from exc
 

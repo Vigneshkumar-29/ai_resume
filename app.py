@@ -27,7 +27,11 @@ from utils.resume_improver import (
     ResumeImprovementError,
     generate_resume_improvements,
 )
-from utils.skill_extractor import MIN_JOB_DESCRIPTION_CHARS
+from utils.skill_extractor import (
+    MIN_JOB_DESCRIPTION_CHARS,
+    SkillExtractionError,
+    extract_job_skills,
+)
 
 MAX_HISTORY_ENTRIES = 10
 MAX_UPLOADED_RESUMES = 5
@@ -284,6 +288,7 @@ def _sync_uploaded_resumes(uploaded_files: list[Any]) -> list[str]:
                 "extraction_error": error_msg,
                 "analysis_result": None,
                 "job_match_result": None,
+                "job_match_jd": None,
                 "ats_result": None,
                 "improvement_result": None,
             }
@@ -354,6 +359,7 @@ def _record_session_history(file_key: str) -> None:
         "completed_phases": completed_phases,
         "analysis_result": record.get("analysis_result"),
         "job_match_result": record.get("job_match_result"),
+        "job_match_jd": record.get("job_match_jd"),
         "ats_result": record.get("ats_result"),
         "improvement_result": record.get("improvement_result"),
     }
@@ -1009,18 +1015,189 @@ def _render_active_resume_banner(
     )
 
 
+def _get_or_extract_jd_skills(cleaned_jd: str) -> dict[str, list[str]]:
+    """Return cached job-description skills or extract them once via Ollama."""
+    cache: dict[str, dict[str, list[str]]] = st.session_state.setdefault(
+        "jd_skills_cache", {}
+    )
+    if cleaned_jd in cache:
+        return cache[cleaned_jd]
+
+    extracted = extract_job_skills(cleaned_jd)
+    if len(cache) >= 5:
+        oldest_key = next(iter(cache))
+        cache.pop(oldest_key, None)
+    cache[cleaned_jd] = extracted
+    return extracted
+
+
+def _is_job_match_current(record: dict[str, Any], cleaned_jd: str) -> bool:
+    """Check whether a resume already has job-match results for the current JD."""
+    if record.get("job_match_result") is None:
+        return False
+    if not cleaned_jd:
+        return True
+    recorded_jd = record.get("job_match_jd")
+    if recorded_jd is None:
+        return cleaned_jd == st.session_state.get("shared_job_description", "").strip()
+    return recorded_jd == cleaned_jd
+
+
+def _get_cached_resume_skills(record: dict[str, Any]) -> list[str] | None:
+    """Reuse previously extracted resume skills from Phase 1 or prior Phase 2 runs."""
+    existing_analysis = record.get("analysis_result")
+    if existing_analysis is not None:
+        combined = (existing_analysis.get("technical_skills") or []) + (
+            existing_analysis.get("soft_skills") or []
+        )
+        if combined:
+            return combined
+
+    existing_match = record.get("job_match_result")
+    if existing_match is not None and existing_match.get("resume_skills"):
+        return list(existing_match["resume_skills"])
+
+    return None
+
+
+def _run_batch_job_matching(
+    target_keys: list[str], job_description: str
+) -> tuple[int, list[tuple[str, str]]]:
+    """Match 1 to 5 resumes against one JD sequentially, caching JD skills once."""
+    cleaned_jd = job_description.strip()
+    total = len(target_keys)
+    progress_bar = st.progress(0, text="Extracting required skills from job description...")
+
+    try:
+        with st.spinner("Extracting job description skills once with Llama 3.1..."):
+            jd_skills = _get_or_extract_jd_skills(cleaned_jd)
+    except SkillExtractionError as exc:
+        progress_bar.empty()
+        return 0, [("Job Description", str(exc))]
+    except Exception as exc:
+        progress_bar.empty()
+        return 0, [("Job Description", f"{type(exc).__name__}: {exc}")]
+
+    success_count = 0
+    errors: list[tuple[str, str]] = []
+
+    with st.spinner(
+        "Matching resume(s) against job description (Llama 3.1 + Sentence Transformers)..."
+    ):
+        for idx, key in enumerate(target_keys, start=1):
+            record = _get_resume_record(key)
+            filename = record.get("filename", key)
+            extraction: PDFExtractionResult | None = record.get("extraction")
+            if extraction is None:
+                continue
+
+            cached_skills = _get_cached_resume_skills(record)
+
+            def _update_progress(
+                pct: int,
+                msg: str,
+                resume_idx: int = idx,
+                resume_name: str = filename,
+            ) -> None:
+                overall = int((((resume_idx - 1) + (pct / 100.0)) / total) * 100)
+                prefix = f"[{resume_idx}/{total}] {resume_name}: " if total > 1 else ""
+                progress_bar.progress(
+                    min(99, max(5, overall)),
+                    text=f"{prefix}{msg}",
+                )
+
+            _update_progress(10, "Starting job match...")
+            try:
+                match_result = match_resume_to_job(
+                    resume_text=extraction.text,
+                    job_description=cleaned_jd,
+                    cached_resume_skills=cached_skills,
+                    cached_jd_skills=jd_skills,
+                    progress_callback=_update_progress,
+                )
+                record["job_match_result"] = match_result
+                record["job_match_jd"] = cleaned_jd
+                _record_session_history(key)
+                success_count += 1
+            except JobMatchError as exc:
+                errors.append((filename, str(exc)))
+            except Exception as exc:
+                errors.append((filename, f"{type(exc).__name__}: {exc}"))
+
+            done_pct = int((idx / total) * 100)
+            progress_bar.progress(
+                done_pct,
+                text=f"Completed {idx} of {total}: {filename}",
+            )
+
+    if success_count == 0 and errors:
+        progress_bar.empty()
+    else:
+        progress_bar.progress(100, text="Job matching complete.")
+    return success_count, errors
+
+
+def _build_job_match_ranking_rows(
+    matched_keys: list[str],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Rank matched candidates by required skill coverage and semantic similarity."""
+    scored: list[tuple[tuple[float, float, int, str], str]] = []
+    for key in matched_keys:
+        record = _get_resume_record(key)
+        match_res = record.get("job_match_result") or {}
+        comp = match_res.get("skill_comparison", {})
+        skill_pct = float(comp.get("skill_match_percentage", 0.0))
+        sim_pct = float(match_res.get("semantic_similarity", 0.0))
+        matched_cnt = int(comp.get("matched_skill_count", 0))
+        label = _format_resume_label(key, matched_keys)
+        scored.append(((-skill_pct, -sim_pct, -matched_cnt, label.casefold()), key))
+
+    scored.sort(key=lambda item: item[0])
+    ranked_keys = [key for _, key in scored]
+
+    rows: list[dict[str, Any]] = []
+    for rank, key in enumerate(ranked_keys, start=1):
+        record = _get_resume_record(key)
+        match_res = record.get("job_match_result") or {}
+        comp = match_res.get("skill_comparison", {})
+        analysis = record.get("analysis_result") or {}
+        candidate_name = (
+            analysis.get("candidate_info", {}).get("name") or "—"
+            if analysis
+            else "—"
+        )
+        missing_skills = comp.get("missing_skills", [])
+        top_missing = ", ".join(missing_skills[:3]) if missing_skills else "None"
+        if len(missing_skills) > 3:
+            top_missing += f" (+{len(missing_skills) - 3} more)"
+
+        rows.append(
+            {
+                "Rank": rank,
+                "Resume File": _format_resume_label(key, ranked_keys),
+                "Candidate Name": candidate_name,
+                "Required Skill Match (%)": float(
+                    comp.get("skill_match_percentage", 0.0)
+                ),
+                "Semantic Similarity (%)": float(
+                    match_res.get("semantic_similarity", 0.0)
+                ),
+                "Skills Matched": (
+                    f"{comp.get('matched_skill_count', 0)} / "
+                    f"{comp.get('required_skill_count', 0)}"
+                ),
+                "Missing Count": len(missing_skills),
+                "Top Missing Skills": top_missing,
+            }
+        )
+    return ranked_keys, rows
+
+
 def _render_job_matching_tab(
     valid_keys: list[str], active_key: str, ollama_ready: bool
 ) -> None:
-    """Render Phase 2 job description matching tab."""
-    _render_active_resume_banner(
-        valid_keys,
-        active_key,
-        "Multi-resume batch ranking for Job Match will be added in Phase 2.",
-    )
-    record = _get_resume_record(active_key)
-    extraction: PDFExtractionResult = record["extraction"]
-
+    """Render Phase 2 job description matching tab for 1 to 5 resumes."""
+    is_multi = len(valid_keys) > 1
     job_description = st.text_area(
         "Paste Target Job Description",
         value=st.session_state.get("shared_job_description", ""),
@@ -1031,13 +1208,60 @@ def _render_job_matching_tab(
         help=f"Provide at least {MIN_JOB_DESCRIPTION_CHARS} characters for accurate matching.",
         key="job_match_jd_input",
     )
+    cleaned_jd = job_description.strip()
 
-    match_clicked = st.button(
-        "Match Resume to Job",
-        type="primary",
-        disabled=not ollama_ready,
-        key="btn_match_job",
-    )
+    pending_keys = [
+        key
+        for key in valid_keys
+        if not _is_job_match_current(_get_resume_record(key), cleaned_jd)
+    ]
+    matched_keys = [
+        key
+        for key in valid_keys
+        if _is_job_match_current(_get_resume_record(key), cleaned_jd)
+    ]
+
+    target_keys: list[str] = []
+    if not is_multi:
+        match_clicked = st.button(
+            "Match Resume to Job",
+            type="primary",
+            disabled=not ollama_ready,
+            key="btn_match_job",
+        )
+        if match_clicked:
+            target_keys = valid_keys
+    else:
+        st.caption(
+            f"{len(valid_keys)} valid resumes loaded "
+            f"({len(matched_keys)} matched for current JD, {len(pending_keys)} pending)."
+        )
+        btn_col1, btn_col2 = st.columns([2, 2])
+        if pending_keys:
+            if btn_col1.button(
+                f"Match Pending Resumes ({len(pending_keys)})",
+                type="primary",
+                disabled=not ollama_ready,
+                key="btn_match_pending_jobs",
+                use_container_width=True,
+            ):
+                target_keys = pending_keys
+            if matched_keys and btn_col2.button(
+                f"Re-match All Resumes ({len(valid_keys)})",
+                disabled=not ollama_ready,
+                key="btn_rematch_all_jobs",
+                use_container_width=True,
+            ):
+                target_keys = valid_keys
+        else:
+            if btn_col1.button(
+                f"Re-match All Resumes ({len(valid_keys)})",
+                type="primary",
+                disabled=not ollama_ready,
+                key="btn_rematch_all_jobs",
+                use_container_width=True,
+            ):
+                target_keys = valid_keys
 
     if not ollama_ready:
         st.warning(
@@ -1045,56 +1269,96 @@ def _render_job_matching_tab(
             "Check the sidebar status and refresh once Ollama is running."
         )
 
-    if match_clicked:
-        if len(job_description.strip()) < MIN_JOB_DESCRIPTION_CHARS:
+    if target_keys:
+        if len(cleaned_jd) < MIN_JOB_DESCRIPTION_CHARS:
             st.error(
                 f"Please enter a job description with at least "
                 f"{MIN_JOB_DESCRIPTION_CHARS} characters."
             )
             return
 
-        cached_skills: list[str] | None = None
-        existing = record.get("analysis_result")
-        if existing is not None:
-            combined = (existing.get("technical_skills") or []) + (
-                existing.get("soft_skills") or []
-            )
-            if combined:
-                cached_skills = combined
+        st.session_state["shared_job_description"] = job_description
+        success_count, errors = _run_batch_job_matching(target_keys, job_description)
+        st.session_state["_job_match_batch_feedback"] = {
+            "is_multi": is_multi,
+            "total": len(target_keys),
+            "success_count": success_count,
+            "errors": errors,
+        }
+        st.rerun()
 
-        progress_bar = st.progress(
-            0, text="Extracting skills from resume and job description..."
+    feedback = st.session_state.pop("_job_match_batch_feedback", None)
+    if isinstance(feedback, dict):
+        if feedback.get("success_count", 0) > 0 and feedback.get("is_multi"):
+            st.success(
+                f"Completed job matching for {feedback['success_count']} "
+                f"of {feedback['total']} resume(s)."
+            )
+        for failed_name, err_msg in feedback.get("errors", []):
+            st.error(f"{failed_name}: {err_msg}")
+
+    if not matched_keys:
+        any_matched = [
+            key
+            for key in valid_keys
+            if _get_resume_record(key).get("job_match_result") is not None
+        ]
+        if not any_matched:
+            return
+        if cleaned_jd:
+            st.info(
+                "Showing previous job match results. Click above to run matching "
+                "for the updated job description."
+            )
+        matched_keys = any_matched
+
+    st.divider()
+    if is_multi and len(matched_keys) > 1:
+        st.markdown("### Candidate Ranking Leaderboard")
+        ranked_keys, ranking_rows = _build_job_match_ranking_rows(matched_keys)
+        top_row = ranking_rows[0]
+        st.success(
+            f"Top Ranked Match: **{top_row['Resume File']}** — "
+            f"{top_row['Required Skill Match (%)']:.1f}% required skill coverage | "
+            f"{top_row['Semantic Similarity (%)']:.1f}% semantic similarity"
         )
-        try:
-            with st.spinner(
-                "Matching resume against job description (Llama 3.1 + Sentence Transformers)..."
-            ):
-                match_result = match_resume_to_job(
-                    resume_text=extraction.text,
-                    job_description=job_description,
-                    cached_resume_skills=cached_skills,
-                    progress_callback=lambda pct, msg: progress_bar.progress(
-                        pct, text=msg
-                    ),
-                )
-            progress_bar.progress(100, text="Job matching complete.")
-            st.session_state["shared_job_description"] = job_description
-            record["job_match_result"] = match_result
-            _record_session_history(active_key)
-        except JobMatchError as exc:
-            progress_bar.empty()
-            st.error(str(exc))
-            return
-        except Exception as exc:
-            progress_bar.empty()
-            st.error(
-                f"An unexpected error occurred during job description matching ({type(exc).__name__}: {exc})."
-            )
-            return
+        st.dataframe(ranking_rows, hide_index=True, use_container_width=True)
 
-    if record.get("job_match_result") is not None:
+        chart_rows = [
+            {
+                "Candidate": row["Resume File"],
+                "Required Skill Match (%)": row["Required Skill Match (%)"],
+                "Semantic Similarity (%)": row["Semantic Similarity (%)"],
+            }
+            for row in ranking_rows
+        ]
+        st.markdown("**Candidate Score Comparison**")
+        st.bar_chart(
+            chart_rows,
+            x="Candidate",
+            y=["Required Skill Match (%)", "Semantic Similarity (%)"],
+            height=260,
+        )
         st.divider()
-        _render_job_match_results(record["job_match_result"])
+    else:
+        ranked_keys = matched_keys
+
+    if is_multi:
+        default_inspect = active_key if active_key in ranked_keys else ranked_keys[0]
+        if st.session_state.get("job_match_inspect_key") not in ranked_keys:
+            st.session_state["job_match_inspect_key"] = default_inspect
+        inspect_key = st.selectbox(
+            "Select Candidate to Inspect Detailed Job Match",
+            options=ranked_keys,
+            format_func=lambda key: _format_resume_label(key, ranked_keys),
+            key="job_match_inspect_key",
+        )
+    else:
+        inspect_key = ranked_keys[0]
+
+    selected_match = _get_resume_record(inspect_key).get("job_match_result")
+    if selected_match is not None:
+        _render_job_match_results(selected_match)
 
 
 def _render_ats_analysis_tab(
@@ -1419,6 +1683,7 @@ def _render_report_and_history_tab(
                 for key in (
                     "analysis_result",
                     "job_match_result",
+                    "job_match_jd",
                     "ats_result",
                     "improvement_result",
                 ):
@@ -1470,7 +1735,16 @@ def _render_uploaded_resumes_overview(
         filename = _format_resume_label(key, file_keys)
         extraction = record.get("extraction")
         if extraction is not None:
-            status = "Analyzed" if record.get("analysis_result") is not None else "Ready"
+            done_phases: list[str] = []
+            if record.get("analysis_result") is not None:
+                done_phases.append("Analyzed")
+            if record.get("job_match_result") is not None:
+                done_phases.append("Matched")
+            if record.get("ats_result") is not None:
+                done_phases.append("ATS")
+            if record.get("improvement_result") is not None:
+                done_phases.append("Improved")
+            status = ", ".join(done_phases) if done_phases else "Ready"
             status_rows.append(
                 {
                     "Resume File": filename,
