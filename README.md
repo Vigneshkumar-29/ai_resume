@@ -7,25 +7,28 @@ A privacy-first, beginner-friendly Generative AI application built with **Python
 ## Key Features
 
 ### 1. Resume Upload & AI Analysis (Phase 1)
-- Accepts text-based `.pdf` resumes up to 5 MB with header, empty-file, encryption, and unreadable-text validation (`utils/pdf_reader.py`).
-- Extracts candidate information (name, education, work experience, projects, certifications), technical/soft skills, project evaluations, strengths, and improvement suggestions using local Llama 3.1 (`utils/resume_analyzer.py`).
+- Accepts **1 to 5** text-based `.pdf` resumes at once (up to 5 MB each) with duplicate detection, header/empty/encryption/unreadable-text validation, and per-file error isolation (`utils/pdf_reader.py`).
+- Supports both single-resume analysis and sequential multi-resume batch analysis with a Candidate Comparison Overview table (`utils/resume_analyzer.py`).
+- Extracts candidate information (name, education, work experience, projects, certifications), technical/soft skills, project evaluations, strengths, and improvement suggestions using local Llama 3.1.
 
 ### 2. Resume & Job Description Matching (Phase 2)
-- Extracts technical and soft skills from both the resume and target job description (`utils/skill_extractor.py`).
+- Extracts technical and soft skills from resumes and the target job description (`utils/skill_extractor.py`), caching job description skills once across multi-resume batches.
 - Compares exact and close semantic skill matches vs. missing skills and computes contextual resume-to-JD similarity via Sentence Transformers (`all-MiniLM-L6-V2`) (`utils/job_matcher.py`).
-- Explains how the candidate's actual projects and experience align with the job description without inventing qualifications.
+- Generates a ranked **Candidate Ranking Leaderboard**, side-by-side score comparison chart, and candidate-level experience alignment explanations without inventing qualifications.
 
 ### 3. Transparent ATS Readiness Check (Phase 3)
 - Checks standard resume sections, formatting/parseability signals (length, page count, bullets, PDF font/glyph artifacts), and keyword coverage (`utils/ats_analyzer.py`).
+- Supports single-resume checks and multi-resume side-by-side ATS comparison tables/charts in both General and Job-Targeted modes, reusing cached skills and embeddings.
 - Produces a transparent 100-point educational rubric breakdown with an explicit disclaimer that it is not an actual score from any commercial ATS platform.
 
 ### 4. Resume Improvement Assistant (Phase 4)
 - Rewrites weak or user-selected bullet points with stronger action verbs while preserving factual accuracy (`utils/resume_improver.py`).
+- Supports targeted per-candidate improvements (including custom bullet rewrites) as well as optional batch improvement generation across multiple uploaded resumes.
 - Generates tailored professional summary drafts, technical keyword guidance, and actionable recommendations.
 
 ### 5. Reports, Session History & Polished Dashboard (Phase 5)
 - Enforces a crisp light-mode dashboard theme with blue accents (`.streamlit/config.toml` + `app.py`).
-- Exports combined Markdown (`.md`) and JSON (`.json`) analysis reports in memory (`utils/report_generator.py`).
+- Exports both **individual** and **combined multi-resume comparison** reports in Markdown (`.md`) and JSON (`.json`) in memory (`utils/report_generator.py`).
 - Tracks session-only analysis history with one-click restore and clear controls.
 
 ## System Architecture

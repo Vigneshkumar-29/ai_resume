@@ -7,7 +7,7 @@ from typing import Any
 
 import streamlit as st
 
-from utils.ats_analyzer import ATSAnalysisError, run_ats_analysis
+from utils.ats_analyzer import ATS_DISCLAIMER, ATSAnalysisError, run_ats_analysis
 from utils.job_matcher import JobMatchError, match_resume_to_job
 from utils.pdf_reader import (
     DEFAULT_MAX_FILE_SIZE_MB,
@@ -15,7 +15,12 @@ from utils.pdf_reader import (
     PDFProcessingError,
     extract_text_from_pdf,
 )
-from utils.report_generator import build_json_report, build_markdown_report
+from utils.report_generator import (
+    build_batch_json_report,
+    build_batch_markdown_report,
+    build_json_report,
+    build_markdown_report,
+)
 from utils.resume_analyzer import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
@@ -290,7 +295,9 @@ def _sync_uploaded_resumes(uploaded_files: list[Any]) -> list[str]:
                 "job_match_result": None,
                 "job_match_jd": None,
                 "ats_result": None,
+                "ats_jd": None,
                 "improvement_result": None,
+                "improvement_jd": None,
             }
 
     for stale_key in [key for key in list(resumes) if key not in active_keys]:
@@ -361,7 +368,9 @@ def _record_session_history(file_key: str) -> None:
         "job_match_result": record.get("job_match_result"),
         "job_match_jd": record.get("job_match_jd"),
         "ats_result": record.get("ats_result"),
+        "ats_jd": record.get("ats_jd"),
         "improvement_result": record.get("improvement_result"),
+        "improvement_jd": record.get("improvement_jd"),
     }
 
     filtered = [item for item in history if item.get("file_key") != file_key]
@@ -1361,18 +1370,175 @@ def _render_job_matching_tab(
         _render_job_match_results(selected_match)
 
 
+def _is_ats_current(record: dict[str, Any], cleaned_jd: str) -> bool:
+    """Check whether a resume has ATS results matching the current JD/general mode."""
+    ats_res = record.get("ats_result")
+    if ats_res is None:
+        return False
+    recorded_jd = record.get("ats_jd")
+    if recorded_jd is None:
+        if not cleaned_jd:
+            return ats_res.get("mode") == "general"
+        return (
+            ats_res.get("mode") == "job_targeted"
+            and cleaned_jd == st.session_state.get("shared_job_description", "").strip()
+        )
+    return recorded_jd == cleaned_jd
+
+
+def _run_batch_ats_analysis(
+    target_keys: list[str], ats_jd: str
+) -> tuple[int, list[tuple[str, str]]]:
+    """Run transparent ATS checks sequentially for 1 to 5 resumes with shared caching."""
+    cleaned_jd = ats_jd.strip()
+    has_jd = bool(cleaned_jd)
+    total = len(target_keys)
+    progress_bar = st.progress(0, text="Checking resume sections and structure...")
+
+    cached_jd_skills: dict[str, list[str]] | None = None
+    if has_jd:
+        # Reuse existing JD skills from session cache or prior Job Match runs before calling Ollama
+        cache = st.session_state.setdefault("jd_skills_cache", {})
+        if cleaned_jd in cache:
+            cached_jd_skills = cache[cleaned_jd]
+        else:
+            for key in st.session_state.get("uploaded_file_keys", []):
+                rec = _get_resume_record(key)
+                jm = rec.get("job_match_result")
+                if _is_job_match_current(rec, cleaned_jd) and jm and jm.get("jd_skills"):
+                    cached_jd_skills = jm["jd_skills"]
+                    cache[cleaned_jd] = cached_jd_skills
+                    break
+
+        if cached_jd_skills is None:
+            try:
+                with st.spinner("Extracting job description keywords once with Llama 3.1..."):
+                    cached_jd_skills = _get_or_extract_jd_skills(cleaned_jd)
+            except SkillExtractionError as exc:
+                progress_bar.empty()
+                return 0, [("Job Description", str(exc))]
+            except Exception as exc:
+                progress_bar.empty()
+                return 0, [("Job Description", f"{type(exc).__name__}: {exc}")]
+
+    success_count = 0
+    errors: list[tuple[str, str]] = []
+
+    with st.spinner("Running transparent ATS analysis..."):
+        for idx, key in enumerate(target_keys, start=1):
+            record = _get_resume_record(key)
+            filename = record.get("filename", key)
+            extraction: PDFExtractionResult | None = record.get("extraction")
+            if extraction is None:
+                continue
+
+            start_pct = int(((idx - 1) / total) * 100)
+            progress_bar.progress(
+                max(10, start_pct),
+                text=f"Running ATS check {idx} of {total}: {filename}...",
+            )
+
+            cached_skills = _get_cached_resume_skills(record)
+            jm = record.get("job_match_result")
+            cached_sim: float | None = None
+            if has_jd and _is_job_match_current(record, cleaned_jd) and jm is not None:
+                cached_sim = jm.get("semantic_similarity")
+
+            try:
+                ats_result = run_ats_analysis(
+                    resume_text=extraction.text,
+                    page_count=extraction.page_count,
+                    job_description=cleaned_jd if has_jd else None,
+                    cached_resume_skills=cached_skills or None,
+                    cached_jd_skills=cached_jd_skills,
+                    cached_semantic_similarity=cached_sim,
+                )
+                record["ats_result"] = ats_result
+                record["ats_jd"] = cleaned_jd
+                _record_session_history(key)
+                success_count += 1
+            except ATSAnalysisError as exc:
+                errors.append((filename, str(exc)))
+            except Exception as exc:
+                errors.append((filename, f"{type(exc).__name__}: {exc}"))
+
+            done_pct = int((idx / total) * 100)
+            progress_bar.progress(
+                done_pct,
+                text=f"Completed ATS check {idx} of {total}: {filename}",
+            )
+
+    if success_count == 0 and errors:
+        progress_bar.empty()
+    else:
+        progress_bar.progress(100, text="ATS analysis complete.")
+    return success_count, errors
+
+
+def _build_ats_comparison_rows(
+    checked_keys: list[str],
+) -> tuple[list[str], list[dict[str, Any]], bool]:
+    """Rank resumes by transparent ATS score and build comparison rows."""
+    scored: list[tuple[tuple[float, float, int, str], str]] = []
+    for key in checked_keys:
+        record = _get_resume_record(key)
+        ats_res = record.get("ats_result") or {}
+        overall = float(ats_res.get("overall_score", 0.0))
+        struct_score = float(ats_res.get("structure", {}).get("structure_score", 0.0))
+        present_cnt = int(ats_res.get("sections", {}).get("present_count", 0))
+        label = _format_resume_label(key, checked_keys)
+        scored.append(((-overall, -struct_score, -present_cnt, label.casefold()), key))
+
+    scored.sort(key=lambda item: item[0])
+    ranked_keys = [key for _, key in scored]
+
+    rows: list[dict[str, Any]] = []
+    all_job_targeted = True
+    for rank, key in enumerate(ranked_keys, start=1):
+        record = _get_resume_record(key)
+        ats_res = record.get("ats_result") or {}
+        sections = ats_res.get("sections", {})
+        structure = ats_res.get("structure", {})
+        keywords = ats_res.get("keywords", {})
+        mode = ats_res.get("mode", "general")
+        if mode != "job_targeted":
+            all_job_targeted = False
+
+        kw_pct = keywords.get("keyword_match_percentage")
+        warnings_count = sum(
+            1
+            for issue in structure.get("formatting_issues", [])
+            if issue.get("severity") == "warning"
+        )
+        missing_sections = sections.get("missing_sections", [])
+        rows.append(
+            {
+                "Rank": rank,
+                "Resume File": _format_resume_label(key, ranked_keys),
+                "Mode": "Job-Targeted" if mode == "job_targeted" else "General",
+                "ATS Score (/100)": float(ats_res.get("overall_score", 0.0)),
+                "Sections Found": (
+                    f"{sections.get('present_count', 0)} / "
+                    f"{sections.get('total_sections', 0)}"
+                ),
+                "Formatting (/25)": float(structure.get("structure_score", 0.0)),
+                "JD Keyword Match (%)": (
+                    round(float(kw_pct), 1) if kw_pct is not None else None
+                ),
+                "Warnings": warnings_count,
+                "Missing Sections": (
+                    ", ".join(missing_sections) if missing_sections else "None"
+                ),
+            }
+        )
+    return ranked_keys, rows, all_job_targeted
+
+
 def _render_ats_analysis_tab(
     valid_keys: list[str], active_key: str, ollama_ready: bool
 ) -> None:
-    """Render Phase 3 transparent ATS analysis tab."""
-    _render_active_resume_banner(
-        valid_keys,
-        active_key,
-        "Multi-resume ATS comparison will be added in Phase 3.",
-    )
-    record = _get_resume_record(active_key)
-    extraction: PDFExtractionResult = record["extraction"]
-
+    """Render Phase 3 transparent ATS analysis tab for 1 to 5 resumes."""
+    is_multi = len(valid_keys) > 1
     default_jd = st.session_state.get("shared_job_description", "")
     ats_jd = st.text_area(
         "Target Job Description (Optional for Role-Specific Keyword Scoring)",
@@ -1385,14 +1551,76 @@ def _render_ats_analysis_tab(
         key="ats_job_description_input",
     )
 
-    has_jd = bool(ats_jd.strip())
-    needs_ollama = has_jd and record.get("job_match_result") is None
-    run_clicked = st.button(
-        "Run ATS Analysis",
-        type="primary",
-        disabled=needs_ollama and not ollama_ready,
-        key="btn_run_ats",
+    cleaned_jd = ats_jd.strip()
+    has_jd = bool(cleaned_jd)
+
+    pending_keys = [
+        key
+        for key in valid_keys
+        if not _is_ats_current(_get_resume_record(key), cleaned_jd)
+    ]
+    checked_keys = [
+        key
+        for key in valid_keys
+        if _is_ats_current(_get_resume_record(key), cleaned_jd)
+    ]
+
+    # Determine whether running pending/all resumes actually requires Ollama
+    jd_skills_cached = cleaned_jd in st.session_state.get("jd_skills_cache", {}) or any(
+        _is_job_match_current(_get_resume_record(k), cleaned_jd)
+        and bool((_get_resume_record(k).get("job_match_result") or {}).get("jd_skills"))
+        for k in valid_keys
     )
+    keys_for_need_check = pending_keys if (is_multi and pending_keys) else valid_keys
+    all_resume_skills_cached = all(
+        _get_cached_resume_skills(_get_resume_record(k)) is not None
+        for k in keys_for_need_check
+    )
+    needs_ollama = has_jd and not (jd_skills_cached and all_resume_skills_cached)
+
+    target_keys: list[str] = []
+    if not is_multi:
+        run_clicked = st.button(
+            "Run ATS Analysis",
+            type="primary",
+            disabled=needs_ollama and not ollama_ready,
+            key="btn_run_ats",
+        )
+        if run_clicked:
+            target_keys = valid_keys
+    else:
+        mode_label = "job-targeted" if has_jd else "general"
+        st.caption(
+            f"{len(valid_keys)} valid resumes loaded "
+            f"({len(checked_keys)} checked for {mode_label} ATS, "
+            f"{len(pending_keys)} pending)."
+        )
+        btn_col1, btn_col2 = st.columns([2, 2])
+        if pending_keys:
+            if btn_col1.button(
+                f"Run ATS on Pending ({len(pending_keys)})",
+                type="primary",
+                disabled=needs_ollama and not ollama_ready,
+                key="btn_run_pending_ats",
+                use_container_width=True,
+            ):
+                target_keys = pending_keys
+            if checked_keys and btn_col2.button(
+                f"Re-run ATS on All ({len(valid_keys)})",
+                disabled=needs_ollama and not ollama_ready,
+                key="btn_rerun_all_ats",
+                use_container_width=True,
+            ):
+                target_keys = valid_keys
+        else:
+            if btn_col1.button(
+                f"Re-run ATS on All ({len(valid_keys)})",
+                type="primary",
+                disabled=needs_ollama and not ollama_ready,
+                key="btn_rerun_all_ats",
+                use_container_width=True,
+            ):
+                target_keys = valid_keys
 
     if needs_ollama and not ollama_ready:
         st.warning(
@@ -1400,74 +1628,249 @@ def _render_ats_analysis_tab(
             "Clear the job description box for a general ATS check, or start Ollama."
         )
 
-    if run_clicked:
-        cached_skills: list[str] | None = None
-        existing = record.get("analysis_result")
-        if existing is not None:
-            cached_skills = (existing.get("technical_skills") or []) + (
-                existing.get("soft_skills") or []
-            )
-
-        cached_jd_skills: dict[str, list[str]] | None = None
-        cached_sim: float | None = None
-        jm = record.get("job_match_result")
-        if (
-            has_jd
-            and ats_jd.strip()
-            == st.session_state.get("shared_job_description", "").strip()
-            and jm is not None
-        ):
-            cached_jd_skills = jm.get("jd_skills")
-            cached_sim = jm.get("semantic_similarity")
-            if not cached_skills:
-                cached_skills = jm.get("resume_skills")
-
-        progress_bar = st.progress(0, text="Checking resume sections and structure...")
-        try:
-            progress_bar.progress(
-                45, text="Analyzing keywords and computing transparent score..."
-            )
-            with st.spinner("Running transparent ATS analysis..."):
-                ats_result = run_ats_analysis(
-                    resume_text=extraction.text,
-                    page_count=extraction.page_count,
-                    job_description=ats_jd if has_jd else None,
-                    cached_resume_skills=cached_skills or None,
-                    cached_jd_skills=cached_jd_skills,
-                    cached_semantic_similarity=cached_sim,
-                )
-            progress_bar.progress(100, text="ATS analysis complete.")
-            if has_jd:
-                st.session_state["shared_job_description"] = ats_jd
-            record["ats_result"] = ats_result
-            _record_session_history(active_key)
-        except ATSAnalysisError as exc:
-            progress_bar.empty()
-            st.error(str(exc))
-            return
-        except Exception as exc:
-            progress_bar.empty()
+    if target_keys:
+        if has_jd and len(cleaned_jd) < MIN_JOB_DESCRIPTION_CHARS:
             st.error(
-                f"An unexpected error occurred during ATS analysis ({type(exc).__name__}: {exc})."
+                f"Job description is too short (minimum {MIN_JOB_DESCRIPTION_CHARS} characters), "
+                "or leave it blank for a general ATS check."
             )
             return
 
-    if record.get("ats_result") is not None:
+        if has_jd:
+            st.session_state["shared_job_description"] = ats_jd
+        success_count, errors = _run_batch_ats_analysis(target_keys, ats_jd)
+        st.session_state["_ats_batch_feedback"] = {
+            "is_multi": is_multi,
+            "total": len(target_keys),
+            "success_count": success_count,
+            "errors": errors,
+        }
+        st.rerun()
+
+    feedback = st.session_state.pop("_ats_batch_feedback", None)
+    if isinstance(feedback, dict):
+        if feedback.get("success_count", 0) > 0 and feedback.get("is_multi"):
+            st.success(
+                f"Completed ATS check for {feedback['success_count']} "
+                f"of {feedback['total']} resume(s)."
+            )
+        for failed_name, err_msg in feedback.get("errors", []):
+            st.error(f"{failed_name}: {err_msg}")
+
+    if not checked_keys:
+        any_checked = [
+            key
+            for key in valid_keys
+            if _get_resume_record(key).get("ats_result") is not None
+        ]
+        if not any_checked:
+            return
+        st.info(
+            "Showing previous ATS check results. Click above to run ATS analysis "
+            "for the current settings."
+        )
+        checked_keys = any_checked
+
+    st.divider()
+    if is_multi and len(checked_keys) > 1:
+        st.markdown("### Multi-Resume ATS Comparison")
+        st.info(ATS_DISCLAIMER)
+        ranked_keys, ats_rows, all_job_targeted = _build_ats_comparison_rows(
+            checked_keys
+        )
+        top_row = ats_rows[0]
+        st.success(
+            f"Highest Transparent ATS Score: **{top_row['Resume File']}** — "
+            f"{top_row['ATS Score (/100)']:.1f} / 100 "
+            f"({top_row['Sections Found']} sections, "
+            f"{top_row['Formatting (/25)']:.1f}/25 formatting)"
+        )
+
+        display_rows = []
+        for row in ats_rows:
+            display_row = dict(row)
+            if not all_job_targeted:
+                val = display_row["JD Keyword Match (%)"]
+                display_row["JD Keyword Match (%)"] = (
+                    f"{val:.1f}%" if val is not None else "N/A"
+                )
+            display_rows.append(display_row)
+
+        st.dataframe(display_rows, hide_index=True, use_container_width=True)
+
+        if all_job_targeted:
+            chart_rows = [
+                {
+                    "Candidate": row["Resume File"],
+                    "ATS Score (/100)": row["ATS Score (/100)"],
+                    "JD Keyword Match (%)": row["JD Keyword Match (%)"] or 0.0,
+                }
+                for row in ats_rows
+            ]
+            chart_y: str | list[str] = ["ATS Score (/100)", "JD Keyword Match (%)"]
+        else:
+            chart_rows = [
+                {
+                    "Candidate": row["Resume File"],
+                    "ATS Score (/100)": row["ATS Score (/100)"],
+                }
+                for row in ats_rows
+            ]
+            chart_y = "ATS Score (/100)"
+
+        st.markdown("**ATS Score Comparison**")
+        st.bar_chart(chart_rows, x="Candidate", y=chart_y, height=250)
         st.divider()
-        _render_ats_results(record["ats_result"])
+    else:
+        ranked_keys = checked_keys
+
+    if is_multi:
+        default_inspect = active_key if active_key in ranked_keys else ranked_keys[0]
+        if st.session_state.get("ats_inspect_key") not in ranked_keys:
+            st.session_state["ats_inspect_key"] = default_inspect
+        inspect_key = st.selectbox(
+            "Select Candidate to Inspect Detailed ATS Breakdown",
+            options=ranked_keys,
+            format_func=lambda key: _format_resume_label(key, ranked_keys),
+            key="ats_inspect_key",
+        )
+    else:
+        inspect_key = ranked_keys[0]
+
+    selected_ats = _get_resume_record(inspect_key).get("ats_result")
+    if selected_ats is not None:
+        _render_ats_results(selected_ats)
+
+
+def _is_improvement_current(record: dict[str, Any], cleaned_jd: str) -> bool:
+    """Check whether resume improvements match the current optional JD."""
+    if record.get("improvement_result") is None:
+        return False
+    recorded_jd = record.get("improvement_jd")
+    if recorded_jd is None:
+        if not cleaned_jd:
+            return True
+        return cleaned_jd == st.session_state.get("shared_job_description", "").strip()
+    return recorded_jd == cleaned_jd
+
+
+def _get_missing_keywords_for_improvement(
+    record: dict[str, Any], cleaned_jd: str
+) -> list[str] | None:
+    """Collect candidate-specific missing keywords from ATS or Job Match results."""
+    ats_res = record.get("ats_result")
+    if ats_res is not None and (not cleaned_jd or _is_ats_current(record, cleaned_jd)):
+        ats_missing = ats_res.get("keywords", {}).get("missing_keywords") or []
+        if ats_missing:
+            return list(ats_missing)
+
+    jm_res = record.get("job_match_result")
+    if jm_res is not None and (
+        not cleaned_jd or _is_job_match_current(record, cleaned_jd)
+    ):
+        jm_missing = (
+            jm_res.get("skill_comparison", {}).get("missing_skills") or []
+        )
+        if jm_missing:
+            return list(jm_missing)
+
+    return None
+
+
+def _run_batch_improvements(
+    target_keys: list[str],
+    improve_jd: str,
+    custom_bullets_by_key: dict[str, str] | None = None,
+) -> tuple[int, list[tuple[str, str]]]:
+    """Generate truthful resume improvements sequentially for 1 to 5 resumes."""
+    cleaned_jd = improve_jd.strip()
+    total = len(target_keys)
+    progress_bar = st.progress(0, text="Reviewing resume content...")
+    success_count = 0
+    errors: list[tuple[str, str]] = []
+
+    with st.spinner("Generating truthful resume improvements locally with Llama 3.1..."):
+        for idx, key in enumerate(target_keys, start=1):
+            record = _get_resume_record(key)
+            filename = record.get("filename", key)
+            extraction: PDFExtractionResult | None = record.get("extraction")
+            if extraction is None:
+                continue
+
+            start_pct = int(((idx - 1) / total) * 100)
+            progress_bar.progress(
+                max(10, start_pct),
+                text=f"Drafting improvements {idx} of {total}: {filename}...",
+            )
+
+            missing_kw = _get_missing_keywords_for_improvement(record, cleaned_jd)
+            bullets_raw = (custom_bullets_by_key or {}).get(key, "").strip()
+
+            try:
+                improvements = generate_resume_improvements(
+                    resume_text=extraction.text,
+                    job_description=cleaned_jd or None,
+                    custom_bullets=bullets_raw or None,
+                    missing_keywords=missing_kw,
+                )
+                record["improvement_result"] = improvements
+                record["improvement_jd"] = cleaned_jd
+                _record_session_history(key)
+                success_count += 1
+            except ResumeImprovementError as exc:
+                errors.append((filename, str(exc)))
+            except Exception as exc:
+                errors.append((filename, f"{type(exc).__name__}: {exc}"))
+
+            done_pct = int((idx / total) * 100)
+            progress_bar.progress(
+                done_pct,
+                text=f"Completed improvements {idx} of {total}: {filename}",
+            )
+
+    if success_count == 0 and errors:
+        progress_bar.empty()
+    else:
+        progress_bar.progress(100, text="Improvements ready.")
+    return success_count, errors
+
+
+def _build_improvement_overview_rows(
+    improved_keys: list[str],
+) -> list[dict[str, Any]]:
+    """Build concise comparison rows for resumes with generated improvements."""
+    rows: list[dict[str, Any]] = []
+    for key in improved_keys:
+        record = _get_resume_record(key)
+        imp = record.get("improvement_result") or {}
+        rows.append(
+            {
+                "Resume File": _format_resume_label(key, improved_keys),
+                "Summary Drafts": len(imp.get("professional_summaries", [])),
+                "Bullet Rewrites": len(imp.get("bullet_rewrites", [])),
+                "Suggested Keywords": len(imp.get("suggested_keywords", [])),
+                "Recommendations": len(imp.get("actionable_recommendations", [])),
+            }
+        )
+    return rows
 
 
 def _render_improvement_tab(
     valid_keys: list[str], active_key: str, ollama_ready: bool
 ) -> None:
-    """Render Phase 4 Resume Improvement Assistant tab."""
-    _render_active_resume_banner(
-        valid_keys,
-        active_key,
-        "Improvements are tailored specifically for the selected resume.",
-    )
-    record = _get_resume_record(active_key)
-    extraction: PDFExtractionResult = record["extraction"]
+    """Render Phase 4 Resume Improvement Assistant tab for 1 to 5 resumes."""
+    is_multi = len(valid_keys) > 1
+    if is_multi:
+        if st.session_state.get("improve_target_key") not in valid_keys:
+            st.session_state["improve_target_key"] = active_key
+        selected_key = st.selectbox(
+            "Select Candidate Resume to Improve",
+            options=valid_keys,
+            format_func=lambda key: _format_resume_label(key, valid_keys),
+            key="improve_target_key",
+        )
+    else:
+        selected_key = valid_keys[0]
 
     default_jd = st.session_state.get("shared_job_description", "")
     improve_jd = st.text_area(
@@ -1480,23 +1883,72 @@ def _render_improvement_tab(
         ),
         key="improve_job_description_input",
     )
+    cleaned_jd = improve_jd.strip()
 
     custom_bullets = st.text_area(
-        "Specific Bullet Points to Rewrite (Optional)",
+        "Specific Bullet Points to Rewrite (Optional — applies to selected resume)",
         height=110,
         placeholder=(
             "Optional: paste specific resume bullets you want rewritten (one per line), "
-            "or leave blank to automatically pick weak bullets from your resume..."
+            "or leave blank to automatically pick weak bullets from the resume..."
         ),
-        key=f"improve_custom_bullets_input_{active_key}",
+        key=f"improve_custom_bullets_input_{selected_key}",
     )
 
-    improve_clicked = st.button(
-        "Generate Resume Improvements",
-        type="primary",
-        disabled=not ollama_ready,
-        key="btn_generate_improvements",
-    )
+    pending_keys = [
+        key
+        for key in valid_keys
+        if not _is_improvement_current(_get_resume_record(key), cleaned_jd)
+    ]
+    improved_keys = [
+        key
+        for key in valid_keys
+        if _is_improvement_current(_get_resume_record(key), cleaned_jd)
+    ]
+
+    target_keys: list[str] = []
+    bullets_map: dict[str, str] = {}
+
+    if not is_multi:
+        improve_clicked = st.button(
+            "Generate Resume Improvements",
+            type="primary",
+            disabled=not ollama_ready,
+            key="btn_generate_improvements",
+        )
+        if improve_clicked:
+            target_keys = [selected_key]
+            bullets_map = {selected_key: custom_bullets}
+    else:
+        st.caption(
+            f"{len(valid_keys)} valid resumes loaded "
+            f"({len(improved_keys)} improved, {len(pending_keys)} pending). "
+            "Batch generation automatically picks weak bullets per candidate."
+        )
+        btn_col1, btn_col2 = st.columns([2, 2])
+        if btn_col1.button(
+            f"Improve Selected ({_format_resume_label(selected_key, valid_keys)})",
+            type="primary",
+            disabled=not ollama_ready,
+            key="btn_improve_selected",
+            use_container_width=True,
+        ):
+            target_keys = [selected_key]
+            bullets_map = {selected_key: custom_bullets}
+
+        batch_label = (
+            f"Improve Pending Resumes ({len(pending_keys)})"
+            if pending_keys
+            else f"Re-generate All ({len(valid_keys)})"
+        )
+        batch_candidates = pending_keys if pending_keys else valid_keys
+        if btn_col2.button(
+            batch_label,
+            disabled=not ollama_ready,
+            key="btn_improve_batch",
+            use_container_width=True,
+        ):
+            target_keys = batch_candidates
 
     if not ollama_ready:
         st.warning(
@@ -1504,52 +1956,78 @@ def _render_improvement_tab(
             "Check the sidebar status and refresh once Ollama is running."
         )
 
-    if improve_clicked:
-        missing_kw: list[str] | None = None
-        if record.get("ats_result") is not None:
-            missing_kw = (
-                record["ats_result"].get("keywords", {}).get("missing_keywords")
-            )
-        elif record.get("job_match_result") is not None:
-            missing_kw = (
-                record["job_match_result"]
-                .get("skill_comparison", {})
-                .get("missing_skills")
-            )
-
-        progress_bar = st.progress(0, text="Reviewing resume content...")
-        try:
-            progress_bar.progress(
-                35, text="Drafting bullet rewrites and summaries with Llama 3.1..."
-            )
-            with st.spinner(
-                "Generating truthful resume improvements locally with Llama 3.1..."
-            ):
-                improvements = generate_resume_improvements(
-                    resume_text=extraction.text,
-                    job_description=improve_jd if improve_jd.strip() else None,
-                    custom_bullets=custom_bullets if custom_bullets.strip() else None,
-                    missing_keywords=missing_kw or None,
-                )
-            progress_bar.progress(100, text="Improvements ready.")
-            if improve_jd.strip():
-                st.session_state["shared_job_description"] = improve_jd
-            record["improvement_result"] = improvements
-            _record_session_history(active_key)
-        except ResumeImprovementError as exc:
-            progress_bar.empty()
-            st.error(str(exc))
-            return
-        except Exception as exc:
-            progress_bar.empty()
+    if target_keys:
+        if cleaned_jd and len(cleaned_jd) < MIN_JOB_DESCRIPTION_CHARS:
             st.error(
-                f"An unexpected error occurred while generating improvements ({type(exc).__name__}: {exc})."
+                f"Job description is too short (minimum {MIN_JOB_DESCRIPTION_CHARS} characters), "
+                "or leave it blank for general resume improvements."
             )
             return
 
-    if record.get("improvement_result") is not None:
+        if cleaned_jd:
+            st.session_state["shared_job_description"] = improve_jd
+        success_count, errors = _run_batch_improvements(
+            target_keys,
+            improve_jd,
+            custom_bullets_by_key=bullets_map,
+        )
+        st.session_state["_improvement_batch_feedback"] = {
+            "is_multi": is_multi,
+            "total": len(target_keys),
+            "success_count": success_count,
+            "errors": errors,
+        }
+        st.rerun()
+
+    feedback = st.session_state.pop("_improvement_batch_feedback", None)
+    if isinstance(feedback, dict):
+        if feedback.get("success_count", 0) > 0 and (
+            feedback.get("is_multi") or feedback.get("total", 0) > 1
+        ):
+            st.success(
+                f"Generated improvements for {feedback['success_count']} "
+                f"of {feedback['total']} resume(s)."
+            )
+        for failed_name, err_msg in feedback.get("errors", []):
+            st.error(f"{failed_name}: {err_msg}")
+
+    if not improved_keys:
+        any_improved = [
+            key
+            for key in valid_keys
+            if _get_resume_record(key).get("improvement_result") is not None
+        ]
+        if not any_improved:
+            return
+        if cleaned_jd:
+            st.info(
+                "Showing previously generated improvements. Click above to tailor "
+                "improvements for the updated job description."
+            )
+        improved_keys = any_improved
+
+    st.divider()
+    if is_multi and len(improved_keys) > 1:
+        st.markdown("### Improvement Generation Overview")
+        st.dataframe(
+            _build_improvement_overview_rows(improved_keys),
+            hide_index=True,
+            use_container_width=True,
+        )
         st.divider()
-        _render_improvement_results(record["improvement_result"])
+
+    display_key = (
+        selected_key if selected_key in improved_keys else improved_keys[0]
+    )
+    if is_multi and display_key != selected_key:
+        st.caption(
+            f"Showing improvements for **{_format_resume_label(display_key, valid_keys)}** "
+            "(the selected candidate does not have generated improvements yet)."
+        )
+
+    selected_improvements = _get_resume_record(display_key).get("improvement_result")
+    if selected_improvements is not None:
+        _render_improvement_results(selected_improvements)
 
 
 def _safe_report_slug(filename: str) -> str:
@@ -1559,20 +2037,115 @@ def _safe_report_slug(filename: str) -> str:
     return cleaned or "resume"
 
 
+def _build_batch_report_candidates(valid_keys: list[str]) -> list[dict[str, Any]]:
+    """Build candidate payload dicts from all valid uploaded resume records."""
+    candidates: list[dict[str, Any]] = []
+    for key in valid_keys:
+        record = _get_resume_record(key)
+        extraction: PDFExtractionResult | None = record.get("extraction")
+        if extraction is None:
+            continue
+        candidates.append(
+            {
+                "filename": _format_resume_label(key, valid_keys),
+                "page_count": extraction.page_count,
+                "word_count": extraction.word_count,
+                "analysis_result": record.get("analysis_result"),
+                "job_match_result": record.get("job_match_result"),
+                "ats_result": record.get("ats_result"),
+                "improvement_result": record.get("improvement_result"),
+            }
+        )
+    return candidates
+
+
 def _render_report_and_history_tab(
     valid_keys: list[str], active_key: str
 ) -> None:
-    """Render Phase 5 downloadable report export and session history."""
-    _render_active_resume_banner(
-        valid_keys,
-        active_key,
-        "Combined multi-resume comparison reports will be added in the final phase.",
-    )
-    record = _get_resume_record(active_key)
+    """Render Phase 5 downloadable single/batch reports and session history."""
+    is_multi = len(valid_keys) > 1
+
+    if is_multi:
+        st.subheader("Combined Multi-Resume Comparison Report")
+        batch_candidates = _build_batch_report_candidates(valid_keys)
+        completion_rows = [
+            {
+                "Resume File": c["filename"],
+                "Resume Analysis": "✓" if c["analysis_result"] is not None else "—",
+                "Job Match": "✓" if c["job_match_result"] is not None else "—",
+                "ATS Check": "✓" if c["ats_result"] is not None else "—",
+                "Improvements": "✓" if c["improvement_result"] is not None else "—",
+            }
+            for c in batch_candidates
+        ]
+        st.dataframe(completion_rows, hide_index=True, use_container_width=True)
+
+        has_any_batch = any(
+            any(
+                [
+                    c["analysis_result"],
+                    c["job_match_result"],
+                    c["ats_result"],
+                    c["improvement_result"],
+                ]
+            )
+            for c in batch_candidates
+        )
+        if not has_any_batch:
+            st.info(
+                "Run at least one analysis tab on your uploaded resumes to generate "
+                "a combined multi-resume comparison report."
+            )
+        else:
+            shared_jd = st.session_state.get("shared_job_description", "")
+            batch_md = build_batch_markdown_report(
+                batch_candidates,
+                target_job_description=shared_jd or None,
+            )
+            batch_json = build_batch_json_report(
+                batch_candidates,
+                target_job_description=shared_jd or None,
+            )
+
+            bcol1, bcol2 = st.columns(2)
+            with bcol1:
+                st.download_button(
+                    label="Download Combined Comparison Report (.md)",
+                    data=batch_md,
+                    file_name="multi_resume_comparison_report.md",
+                    mime="text/markdown",
+                    type="primary",
+                    use_container_width=True,
+                )
+            with bcol2:
+                st.download_button(
+                    label="Download Combined Comparison Report (.json)",
+                    data=batch_json,
+                    file_name="multi_resume_comparison_report.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
+
+            with st.expander("Preview Combined Markdown Report", expanded=False):
+                st.markdown(batch_md)
+
+        st.divider()
+        st.subheader("Individual Candidate Report")
+        if st.session_state.get("report_candidate_key") not in valid_keys:
+            st.session_state["report_candidate_key"] = active_key
+        report_key = st.selectbox(
+            "Select Candidate for Individual Report Export",
+            options=valid_keys,
+            format_func=lambda key: _format_resume_label(key, valid_keys),
+            key="report_candidate_key",
+        )
+    else:
+        st.subheader("Download Analysis Report")
+        report_key = valid_keys[0]
+
+    record = _get_resume_record(report_key)
     uploaded_name = record.get("filename", "resume.pdf")
     extraction: PDFExtractionResult = record["extraction"]
-
-    st.subheader("Download Analysis Report")
 
     analysis_res = record.get("analysis_result")
     job_match_res = record.get("job_match_result")
@@ -1628,7 +2201,7 @@ def _render_report_and_history_tab(
                 data=md_report,
                 file_name=f"{slug}_analysis_report.md",
                 mime="text/markdown",
-                type="primary",
+                type="secondary" if is_multi else "primary",
                 use_container_width=True,
             )
         with dl_col2:
@@ -1659,11 +2232,15 @@ def _render_report_and_history_tab(
         phases = ", ".join(entry.get("completed_phases", []))
         metrics_parts: list[str] = []
         if entry.get("job_match_result"):
-            sim = entry["job_match_result"].get("semantic_similarity", 0.0)
-            metrics_parts.append(f"Semantic Match: {sim:.1f}%")
+            jm = entry["job_match_result"]
+            skill_pct = jm.get("skill_comparison", {}).get("skill_match_percentage")
+            if skill_pct is not None:
+                metrics_parts.append(f"Skill Match: {float(skill_pct):.1f}%")
+            sim = jm.get("semantic_similarity", 0.0)
+            metrics_parts.append(f"Semantic: {sim:.1f}%")
         if entry.get("ats_result"):
             ats_score = entry["ats_result"].get("overall_score", 0.0)
-            metrics_parts.append(f"ATS Score: {ats_score:.1f}/100")
+            metrics_parts.append(f"ATS: {ats_score:.1f}/100")
 
         with st.container(border=True):
             c1, c2, c3 = st.columns([3, 2, 1])
@@ -1685,7 +2262,9 @@ def _render_report_and_history_tab(
                     "job_match_result",
                     "job_match_jd",
                     "ats_result",
+                    "ats_jd",
                     "improvement_result",
+                    "improvement_jd",
                 ):
                     target_record[key] = entry.get(key)
                 st.rerun()
