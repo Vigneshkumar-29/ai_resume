@@ -30,6 +30,7 @@ from utils.resume_improver import (
 from utils.skill_extractor import MIN_JOB_DESCRIPTION_CHARS
 
 MAX_HISTORY_ENTRIES = 10
+MAX_UPLOADED_RESUMES = 5
 
 st.set_page_config(
     page_title="AI Resume Analyzer",
@@ -224,21 +225,121 @@ def _apply_styles() -> None:
     )
 
 
-def _record_session_history(
-    filename: str, page_count: int, word_count: int
-) -> None:
-    """Save or update the current resume's completed phases in session history."""
-    history: list[dict[str, Any]] = st.session_state.setdefault("analysis_history", [])
-    file_key = st.session_state.get("active_file_key", filename)
+def _build_file_key(filename: str, file_size: int) -> str:
+    """Create a stable session key for an uploaded PDF file."""
+    return f"{filename}:{file_size}"
 
+
+def _deduplicate_uploaded_files(
+    uploaded_files: list[Any],
+) -> tuple[list[Any], list[str]]:
+    """Deduplicate uploaded files by (name, size) while preserving upload order."""
+    seen: set[str] = set()
+    unique_files: list[Any] = []
+    duplicate_names: list[str] = []
+
+    for uploaded_file in uploaded_files:
+        key = _build_file_key(uploaded_file.name, uploaded_file.size)
+        if key in seen:
+            duplicate_names.append(uploaded_file.name)
+            continue
+        seen.add(key)
+        unique_files.append(uploaded_file)
+
+    return unique_files, duplicate_names
+
+
+def _extract_single_resume(
+    uploaded_file: Any,
+) -> tuple[PDFExtractionResult | None, str | None]:
+    """Validate and extract text from one PDF without failing other uploaded files."""
+    try:
+        extraction = extract_text_from_pdf(
+            uploaded_file,
+            filename=uploaded_file.name,
+            max_size_mb=DEFAULT_MAX_FILE_SIZE_MB,
+        )
+        return extraction, None
+    except PDFProcessingError as exc:
+        return None, str(exc)
+    except Exception:
+        return None, "An unexpected error occurred while reading the uploaded PDF."
+
+
+def _sync_uploaded_resumes(uploaded_files: list[Any]) -> list[str]:
+    """Sync session state with the current list of uploaded PDF files (1 to 5)."""
+    resumes: dict[str, dict[str, Any]] = st.session_state.setdefault("resumes", {})
+    active_keys: list[str] = []
+
+    for uploaded_file in uploaded_files:
+        file_key = _build_file_key(uploaded_file.name, uploaded_file.size)
+        active_keys.append(file_key)
+        if file_key not in resumes:
+            extraction, error_msg = _extract_single_resume(uploaded_file)
+            resumes[file_key] = {
+                "file_key": file_key,
+                "filename": uploaded_file.name,
+                "size": uploaded_file.size,
+                "extraction": extraction,
+                "extraction_error": error_msg,
+                "analysis_result": None,
+                "job_match_result": None,
+                "ats_result": None,
+                "improvement_result": None,
+            }
+
+    for stale_key in [key for key in list(resumes) if key not in active_keys]:
+        resumes.pop(stale_key, None)
+
+    st.session_state["uploaded_file_keys"] = active_keys
+    return active_keys
+
+
+def _get_resume_record(file_key: str) -> dict[str, Any]:
+    """Return the session-state record for a given uploaded resume key."""
+    return st.session_state.get("resumes", {}).get(file_key, {})
+
+
+def _get_valid_resume_keys(file_keys: list[str]) -> list[str]:
+    """Return keys for uploaded resumes whose PDF text was extracted successfully."""
+    return [
+        key
+        for key in file_keys
+        if _get_resume_record(key).get("extraction") is not None
+    ]
+
+
+def _format_resume_label(file_key: str, all_keys: list[str]) -> str:
+    """Format a readable label, disambiguating identical filenames with file size."""
+    record = _get_resume_record(file_key)
+    filename = record.get("filename", file_key)
+    same_name_count = sum(
+        1
+        for key in all_keys
+        if _get_resume_record(key).get("filename") == filename
+    )
+    if same_name_count > 1:
+        size_kb = max(1, round(int(record.get("size", 0)) / 1024))
+        return f"{filename} ({size_kb} KB)"
+    return filename
+
+
+def _record_session_history(file_key: str) -> None:
+    """Save or update a resume's completed phases in session history."""
+    record = _get_resume_record(file_key)
+    extraction: PDFExtractionResult | None = record.get("extraction")
+    if extraction is None:
+        return
+
+    history: list[dict[str, Any]] = st.session_state.setdefault("analysis_history", [])
     completed_phases: list[str] = []
-    if "analysis_result" in st.session_state:
+    if record.get("analysis_result") is not None:
         completed_phases.append("Resume Analysis")
-    if "job_match_result" in st.session_state:
+    if record.get("job_match_result") is not None:
         completed_phases.append("Job Match")
-    if "ats_result" in st.session_state:
+    if record.get("ats_result") is not None:
         completed_phases.append("ATS Check")
-    if "improvement_result" in st.session_state:
+    if record.get("improvement_result") is not None:
         completed_phases.append("Improvements")
 
     if not completed_phases:
@@ -246,15 +347,15 @@ def _record_session_history(
 
     entry = {
         "file_key": file_key,
-        "filename": filename,
-        "page_count": page_count,
-        "word_count": word_count,
+        "filename": record.get("filename", "resume.pdf"),
+        "page_count": extraction.page_count,
+        "word_count": extraction.word_count,
         "updated_at": datetime.now().strftime("%H:%M:%S"),
         "completed_phases": completed_phases,
-        "analysis_result": st.session_state.get("analysis_result"),
-        "job_match_result": st.session_state.get("job_match_result"),
-        "ats_result": st.session_state.get("ats_result"),
-        "improvement_result": st.session_state.get("improvement_result"),
+        "analysis_result": record.get("analysis_result"),
+        "job_match_result": record.get("job_match_result"),
+        "ats_result": record.get("ats_result"),
+        "improvement_result": record.get("improvement_result"),
     }
 
     filtered = [item for item in history if item.get("file_key") != file_key]
@@ -714,32 +815,129 @@ def _render_improvement_results(improvements: dict[str, Any]) -> None:
         )
 
 
-def _extract_uploaded_resume(uploaded_file: Any) -> PDFExtractionResult | None:
-    """Validate and extract text from the uploaded PDF with user-friendly errors."""
-    try:
-        return extract_text_from_pdf(
-            uploaded_file,
-            filename=uploaded_file.name,
-            max_size_mb=DEFAULT_MAX_FILE_SIZE_MB,
+def _build_analysis_comparison_rows(analyzed_keys: list[str]) -> list[dict[str, Any]]:
+    """Build concise comparison rows for multiple analyzed resumes."""
+    rows: list[dict[str, Any]] = []
+    for key in analyzed_keys:
+        record = _get_resume_record(key)
+        analysis = record.get("analysis_result") or {}
+        info = analysis.get("candidate_info", {})
+        rows.append(
+            {
+                "Resume File": _format_resume_label(key, analyzed_keys),
+                "Candidate Name": info.get("name", "Not found"),
+                "Technical Skills": len(analysis.get("technical_skills", [])),
+                "Soft Skills": len(analysis.get("soft_skills", [])),
+                "Education": len(info.get("education", [])),
+                "Work Experience": len(info.get("work_experience", [])),
+                "Projects": len(info.get("projects", [])),
+            }
         )
-    except PDFProcessingError as exc:
-        st.error(str(exc))
-        return None
-    except Exception:
-        st.error("An unexpected error occurred while reading the uploaded PDF.")
-        return None
+    return rows
+
+
+def _run_batch_resume_analysis(
+    target_keys: list[str],
+) -> tuple[int, list[tuple[str, str]]]:
+    """Sequentially analyze one or more resumes, saving each result as it finishes."""
+    total = len(target_keys)
+    progress_bar = st.progress(0, text="Preparing resume text for local AI...")
+    success_count = 0
+    errors: list[tuple[str, str]] = []
+
+    with st.spinner("Analyzing resume(s) locally with Ollama (Llama 3.1)..."):
+        for idx, key in enumerate(target_keys, start=1):
+            record = _get_resume_record(key)
+            filename = record.get("filename", key)
+            extraction: PDFExtractionResult | None = record.get("extraction")
+            if extraction is None:
+                continue
+
+            start_pct = int(((idx - 1) / total) * 100)
+            progress_bar.progress(
+                max(5, start_pct),
+                text=f"Analyzing resume {idx} of {total}: {filename}...",
+            )
+            try:
+                result = analyze_resume(extraction.text)
+                record["analysis_result"] = result
+                _record_session_history(key)
+                success_count += 1
+            except ResumeAnalysisError as exc:
+                errors.append((filename, str(exc)))
+            except Exception as exc:
+                errors.append((filename, f"{type(exc).__name__}: {exc}"))
+
+            done_pct = int((idx / total) * 100)
+            progress_bar.progress(
+                done_pct,
+                text=f"Completed {idx} of {total}: {filename}",
+            )
+
+    if success_count == 0 and errors:
+        progress_bar.empty()
+    else:
+        progress_bar.progress(100, text="Resume analysis complete.")
+    return success_count, errors
 
 
 def _render_resume_analysis_tab(
-    uploaded_name: str, extraction: PDFExtractionResult, ollama_ready: bool
+    valid_keys: list[str], active_key: str, ollama_ready: bool
 ) -> None:
-    """Render Phase 1 resume analysis tab."""
-    analyze_clicked = st.button(
-        "Analyze Resume",
-        type="primary",
-        disabled=not ollama_ready,
-        key="btn_analyze_resume",
-    )
+    """Render Phase 1 resume analysis tab for single or multiple (1–5) resumes."""
+    is_multi = len(valid_keys) > 1
+    pending_keys = [
+        key
+        for key in valid_keys
+        if _get_resume_record(key).get("analysis_result") is None
+    ]
+    analyzed_keys = [
+        key
+        for key in valid_keys
+        if _get_resume_record(key).get("analysis_result") is not None
+    ]
+
+    target_keys: list[str] = []
+    if not is_multi:
+        analyze_clicked = st.button(
+            "Analyze Resume",
+            type="primary",
+            disabled=not ollama_ready,
+            key="btn_analyze_resume",
+        )
+        if analyze_clicked:
+            target_keys = valid_keys
+    else:
+        st.caption(
+            f"{len(valid_keys)} valid resumes loaded "
+            f"({len(analyzed_keys)} analyzed, {len(pending_keys)} pending)."
+        )
+        btn_col1, btn_col2 = st.columns([2, 2])
+        if pending_keys:
+            if btn_col1.button(
+                f"Analyze Pending Resumes ({len(pending_keys)})",
+                type="primary",
+                disabled=not ollama_ready,
+                key="btn_analyze_pending_resumes",
+                use_container_width=True,
+            ):
+                target_keys = pending_keys
+            if analyzed_keys and btn_col2.button(
+                f"Re-analyze All Resumes ({len(valid_keys)})",
+                disabled=not ollama_ready,
+                key="btn_reanalyze_all_resumes",
+                use_container_width=True,
+            ):
+                target_keys = valid_keys
+        else:
+            if btn_col1.button(
+                f"Re-analyze All Resumes ({len(valid_keys)})",
+                type="primary",
+                disabled=not ollama_ready,
+                key="btn_reanalyze_all_resumes",
+                use_container_width=True,
+            ):
+                target_keys = valid_keys
 
     if not ollama_ready:
         st.warning(
@@ -747,37 +945,82 @@ def _render_resume_analysis_tab(
             "Check the sidebar status and refresh once Ollama is running."
         )
 
-    if analyze_clicked:
-        progress_bar = st.progress(0, text="Preparing resume text for local AI...")
-        try:
-            progress_bar.progress(25, text="Sending resume to local Llama 3.1 model...")
-            with st.spinner("Analyzing resume locally with Ollama (Llama 3.1)..."):
-                result = analyze_resume(extraction.text)
-            progress_bar.progress(100, text="Analysis complete.")
-            st.session_state["analysis_result"] = result
-            _record_session_history(
-                uploaded_name, extraction.page_count, extraction.word_count
-            )
-        except ResumeAnalysisError as exc:
-            progress_bar.empty()
-            st.error(str(exc))
-            return
-        except Exception as exc:
-            progress_bar.empty()
-            st.error(
-                f"An unexpected error occurred during AI resume analysis ({type(exc).__name__}: {exc})."
-            )
-            return
+    if target_keys:
+        success_count, errors = _run_batch_resume_analysis(target_keys)
+        st.session_state["_analysis_batch_feedback"] = {
+            "is_multi": is_multi,
+            "total": len(target_keys),
+            "success_count": success_count,
+            "errors": errors,
+        }
+        st.rerun()
 
-    if "analysis_result" in st.session_state:
+    feedback = st.session_state.pop("_analysis_batch_feedback", None)
+    if isinstance(feedback, dict):
+        if feedback.get("success_count", 0) > 0 and feedback.get("is_multi"):
+            st.success(
+                f"Completed AI analysis for {feedback['success_count']} "
+                f"of {feedback['total']} resume(s)."
+            )
+        for failed_name, err_msg in feedback.get("errors", []):
+            st.error(f"{failed_name}: {err_msg}")
+
+    if not analyzed_keys:
+        return
+
+    st.divider()
+    if is_multi and len(analyzed_keys) > 1:
+        st.markdown("### Candidate Comparison Overview")
+        st.dataframe(
+            _build_analysis_comparison_rows(analyzed_keys),
+            hide_index=True,
+            use_container_width=True,
+        )
         st.divider()
-        _render_analysis_results(st.session_state["analysis_result"])
+
+    if is_multi:
+        default_inspect = active_key if active_key in analyzed_keys else analyzed_keys[0]
+        if st.session_state.get("analysis_inspect_key") not in analyzed_keys:
+            st.session_state["analysis_inspect_key"] = default_inspect
+        inspect_key = st.selectbox(
+            "Select Candidate to Inspect Detailed Analysis",
+            options=analyzed_keys,
+            format_func=lambda key: _format_resume_label(key, analyzed_keys),
+            key="analysis_inspect_key",
+        )
+    else:
+        inspect_key = analyzed_keys[0]
+
+    selected_analysis = _get_resume_record(inspect_key).get("analysis_result")
+    if selected_analysis is not None:
+        _render_analysis_results(selected_analysis)
+
+
+def _render_active_resume_banner(
+    valid_keys: list[str], active_key: str, phase_note: str
+) -> None:
+    """Show which resume is active when multiple resumes are loaded."""
+    if len(valid_keys) <= 1:
+        return
+    active_label = _format_resume_label(active_key, valid_keys)
+    st.info(
+        f"Active resume: **{active_label}** (switch above under *Uploaded Resumes*). "
+        f"{phase_note}"
+    )
 
 
 def _render_job_matching_tab(
-    uploaded_name: str, extraction: PDFExtractionResult, ollama_ready: bool
+    valid_keys: list[str], active_key: str, ollama_ready: bool
 ) -> None:
     """Render Phase 2 job description matching tab."""
+    _render_active_resume_banner(
+        valid_keys,
+        active_key,
+        "Multi-resume batch ranking for Job Match will be added in Phase 2.",
+    )
+    record = _get_resume_record(active_key)
+    extraction: PDFExtractionResult = record["extraction"]
+
     job_description = st.text_area(
         "Paste Target Job Description",
         value=st.session_state.get("shared_job_description", ""),
@@ -811,8 +1054,8 @@ def _render_job_matching_tab(
             return
 
         cached_skills: list[str] | None = None
-        if "analysis_result" in st.session_state:
-            existing = st.session_state["analysis_result"]
+        existing = record.get("analysis_result")
+        if existing is not None:
             combined = (existing.get("technical_skills") or []) + (
                 existing.get("soft_skills") or []
             )
@@ -836,10 +1079,8 @@ def _render_job_matching_tab(
                 )
             progress_bar.progress(100, text="Job matching complete.")
             st.session_state["shared_job_description"] = job_description
-            st.session_state["job_match_result"] = match_result
-            _record_session_history(
-                uploaded_name, extraction.page_count, extraction.word_count
-            )
+            record["job_match_result"] = match_result
+            _record_session_history(active_key)
         except JobMatchError as exc:
             progress_bar.empty()
             st.error(str(exc))
@@ -851,15 +1092,23 @@ def _render_job_matching_tab(
             )
             return
 
-    if "job_match_result" in st.session_state:
+    if record.get("job_match_result") is not None:
         st.divider()
-        _render_job_match_results(st.session_state["job_match_result"])
+        _render_job_match_results(record["job_match_result"])
 
 
 def _render_ats_analysis_tab(
-    uploaded_name: str, extraction: PDFExtractionResult, ollama_ready: bool
+    valid_keys: list[str], active_key: str, ollama_ready: bool
 ) -> None:
     """Render Phase 3 transparent ATS analysis tab."""
+    _render_active_resume_banner(
+        valid_keys,
+        active_key,
+        "Multi-resume ATS comparison will be added in Phase 3.",
+    )
+    record = _get_resume_record(active_key)
+    extraction: PDFExtractionResult = record["extraction"]
+
     default_jd = st.session_state.get("shared_job_description", "")
     ats_jd = st.text_area(
         "Target Job Description (Optional for Role-Specific Keyword Scoring)",
@@ -873,7 +1122,7 @@ def _render_ats_analysis_tab(
     )
 
     has_jd = bool(ats_jd.strip())
-    needs_ollama = has_jd and "job_match_result" not in st.session_state
+    needs_ollama = has_jd and record.get("job_match_result") is None
     run_clicked = st.button(
         "Run ATS Analysis",
         type="primary",
@@ -889,21 +1138,21 @@ def _render_ats_analysis_tab(
 
     if run_clicked:
         cached_skills: list[str] | None = None
-        if "analysis_result" in st.session_state:
-            existing = st.session_state["analysis_result"]
+        existing = record.get("analysis_result")
+        if existing is not None:
             cached_skills = (existing.get("technical_skills") or []) + (
                 existing.get("soft_skills") or []
             )
 
         cached_jd_skills: dict[str, list[str]] | None = None
         cached_sim: float | None = None
+        jm = record.get("job_match_result")
         if (
             has_jd
             and ats_jd.strip()
             == st.session_state.get("shared_job_description", "").strip()
-            and "job_match_result" in st.session_state
+            and jm is not None
         ):
-            jm = st.session_state["job_match_result"]
             cached_jd_skills = jm.get("jd_skills")
             cached_sim = jm.get("semantic_similarity")
             if not cached_skills:
@@ -926,10 +1175,8 @@ def _render_ats_analysis_tab(
             progress_bar.progress(100, text="ATS analysis complete.")
             if has_jd:
                 st.session_state["shared_job_description"] = ats_jd
-            st.session_state["ats_result"] = ats_result
-            _record_session_history(
-                uploaded_name, extraction.page_count, extraction.word_count
-            )
+            record["ats_result"] = ats_result
+            _record_session_history(active_key)
         except ATSAnalysisError as exc:
             progress_bar.empty()
             st.error(str(exc))
@@ -941,15 +1188,23 @@ def _render_ats_analysis_tab(
             )
             return
 
-    if "ats_result" in st.session_state:
+    if record.get("ats_result") is not None:
         st.divider()
-        _render_ats_results(st.session_state["ats_result"])
+        _render_ats_results(record["ats_result"])
 
 
 def _render_improvement_tab(
-    uploaded_name: str, extraction: PDFExtractionResult, ollama_ready: bool
+    valid_keys: list[str], active_key: str, ollama_ready: bool
 ) -> None:
     """Render Phase 4 Resume Improvement Assistant tab."""
+    _render_active_resume_banner(
+        valid_keys,
+        active_key,
+        "Improvements are tailored specifically for the selected resume.",
+    )
+    record = _get_resume_record(active_key)
+    extraction: PDFExtractionResult = record["extraction"]
+
     default_jd = st.session_state.get("shared_job_description", "")
     improve_jd = st.text_area(
         "Target Job Description (Optional)",
@@ -969,7 +1224,7 @@ def _render_improvement_tab(
             "Optional: paste specific resume bullets you want rewritten (one per line), "
             "or leave blank to automatically pick weak bullets from your resume..."
         ),
-        key="improve_custom_bullets_input",
+        key=f"improve_custom_bullets_input_{active_key}",
     )
 
     improve_clicked = st.button(
@@ -987,15 +1242,13 @@ def _render_improvement_tab(
 
     if improve_clicked:
         missing_kw: list[str] | None = None
-        if "ats_result" in st.session_state:
+        if record.get("ats_result") is not None:
             missing_kw = (
-                st.session_state["ats_result"]
-                .get("keywords", {})
-                .get("missing_keywords")
+                record["ats_result"].get("keywords", {}).get("missing_keywords")
             )
-        elif "job_match_result" in st.session_state:
+        elif record.get("job_match_result") is not None:
             missing_kw = (
-                st.session_state["job_match_result"]
+                record["job_match_result"]
                 .get("skill_comparison", {})
                 .get("missing_skills")
             )
@@ -1017,10 +1270,8 @@ def _render_improvement_tab(
             progress_bar.progress(100, text="Improvements ready.")
             if improve_jd.strip():
                 st.session_state["shared_job_description"] = improve_jd
-            st.session_state["improvement_result"] = improvements
-            _record_session_history(
-                uploaded_name, extraction.page_count, extraction.word_count
-            )
+            record["improvement_result"] = improvements
+            _record_session_history(active_key)
         except ResumeImprovementError as exc:
             progress_bar.empty()
             st.error(str(exc))
@@ -1032,9 +1283,9 @@ def _render_improvement_tab(
             )
             return
 
-    if "improvement_result" in st.session_state:
+    if record.get("improvement_result") is not None:
         st.divider()
-        _render_improvement_results(st.session_state["improvement_result"])
+        _render_improvement_results(record["improvement_result"])
 
 
 def _safe_report_slug(filename: str) -> str:
@@ -1045,15 +1296,24 @@ def _safe_report_slug(filename: str) -> str:
 
 
 def _render_report_and_history_tab(
-    uploaded_name: str, extraction: PDFExtractionResult
+    valid_keys: list[str], active_key: str
 ) -> None:
     """Render Phase 5 downloadable report export and session history."""
+    _render_active_resume_banner(
+        valid_keys,
+        active_key,
+        "Combined multi-resume comparison reports will be added in the final phase.",
+    )
+    record = _get_resume_record(active_key)
+    uploaded_name = record.get("filename", "resume.pdf")
+    extraction: PDFExtractionResult = record["extraction"]
+
     st.subheader("Download Analysis Report")
 
-    analysis_res = st.session_state.get("analysis_result")
-    job_match_res = st.session_state.get("job_match_result")
-    ats_res = st.session_state.get("ats_result")
-    improvement_res = st.session_state.get("improvement_result")
+    analysis_res = record.get("analysis_result")
+    job_match_res = record.get("job_match_result")
+    ats_res = record.get("ats_result")
+    improvement_res = record.get("improvement_result")
 
     phase_status = {
         "Phase 1: Resume Analysis": analysis_res is not None,
@@ -1149,17 +1409,119 @@ def _render_report_and_history_tab(
             if metrics_parts:
                 c2.caption(" | ".join(metrics_parts))
             if c3.button("Restore", key=f"restore_hist_{idx}", use_container_width=True):
+                target_key = entry.get("file_key", "")
+                resumes = st.session_state.get("resumes", {})
+                if target_key in resumes:
+                    target_record = resumes[target_key]
+                    st.session_state["_pending_active_resume_key"] = target_key
+                else:
+                    target_record = record
                 for key in (
                     "analysis_result",
                     "job_match_result",
                     "ats_result",
                     "improvement_result",
                 ):
-                    if entry.get(key) is not None:
-                        st.session_state[key] = entry[key]
-                    else:
-                        st.session_state.pop(key, None)
+                    target_record[key] = entry.get(key)
                 st.rerun()
+
+
+def _render_uploaded_resumes_overview(
+    file_keys: list[str], valid_keys: list[str]
+) -> str | None:
+    """Display uploaded resume summary (1 or 2–5 files) and return the active key."""
+    pending_active_key = st.session_state.pop("_pending_active_resume_key", None)
+    if pending_active_key in valid_keys:
+        st.session_state["active_resume_key"] = pending_active_key
+
+    if len(file_keys) == 1:
+        record = _get_resume_record(file_keys[0])
+        extraction: PDFExtractionResult | None = record.get("extraction")
+        if extraction is None:
+            st.error(
+                record.get("extraction_error")
+                or "Could not extract readable text from the uploaded PDF."
+            )
+            return None
+        meta_col1, meta_col2, meta_col3 = st.columns(3)
+        meta_col1.metric("Uploaded File", record["filename"])
+        meta_col2.metric("Pages", extraction.page_count)
+        meta_col3.metric("Extracted Words", extraction.word_count)
+
+        with st.expander("Preview Extracted Resume Text", expanded=False):
+            st.text_area(
+                "Extracted text",
+                value=extraction.text,
+                height=200,
+                disabled=True,
+                label_visibility="collapsed",
+            )
+        return valid_keys[0]
+
+    st.markdown("### Uploaded Resumes")
+    summary_col1, summary_col2 = st.columns(2)
+    summary_col1.metric("Uploaded Files", f"{len(file_keys)} / {MAX_UPLOADED_RESUMES}")
+    summary_col2.metric("Ready for Analysis", f"{len(valid_keys)} / {len(file_keys)}")
+
+    status_rows: list[dict[str, Any]] = []
+    failed_items: list[tuple[str, str]] = []
+    for key in file_keys:
+        record = _get_resume_record(key)
+        filename = _format_resume_label(key, file_keys)
+        extraction = record.get("extraction")
+        if extraction is not None:
+            status = "Analyzed" if record.get("analysis_result") is not None else "Ready"
+            status_rows.append(
+                {
+                    "Resume File": filename,
+                    "Status": status,
+                    "Pages": extraction.page_count,
+                    "Words": extraction.word_count,
+                }
+            )
+        else:
+            err = record.get("extraction_error") or "Failed to extract text."
+            failed_items.append((filename, err))
+            status_rows.append(
+                {
+                    "Resume File": filename,
+                    "Status": "Error",
+                    "Pages": 0,
+                    "Words": 0,
+                }
+            )
+
+    st.dataframe(status_rows, hide_index=True, use_container_width=True)
+    for failed_name, err_msg in failed_items:
+        st.error(f"{failed_name}: {err_msg}")
+
+    if not valid_keys:
+        return None
+
+    if st.session_state.get("active_resume_key") not in valid_keys:
+        st.session_state["active_resume_key"] = valid_keys[0]
+
+    active_key = st.selectbox(
+        "Active Resume (for text preview & single-resume tabs)",
+        options=valid_keys,
+        format_func=lambda key: _format_resume_label(key, valid_keys),
+        key="active_resume_key",
+    )
+    active_record = _get_resume_record(active_key)
+    active_extraction: PDFExtractionResult = active_record["extraction"]
+    with st.expander(
+        f"Preview Extracted Text — {_format_resume_label(active_key, valid_keys)}",
+        expanded=False,
+    ):
+        st.text_area(
+            "Extracted text",
+            value=active_extraction.text,
+            height=200,
+            disabled=True,
+            label_visibility="collapsed",
+            key=f"preview_text_{active_key}",
+        )
+    return active_key
 
 
 def main() -> None:
@@ -1184,41 +1546,45 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    uploaded_file = st.file_uploader(
-        "Upload Resume (PDF)",
+    uploaded_files = st.file_uploader(
+        f"Upload Resume(s) (PDF, 1 to {MAX_UPLOADED_RESUMES} files)",
         type=["pdf"],
-        help=f"Accepted format: text-based PDF up to {DEFAULT_MAX_FILE_SIZE_MB} MB.",
+        accept_multiple_files=True,
+        help=(
+            f"Upload 1 text-based PDF or up to {MAX_UPLOADED_RESUMES} PDFs at once "
+            f"(max {DEFAULT_MAX_FILE_SIZE_MB} MB each)."
+        ),
     )
 
-    if uploaded_file is None:
-        st.info("Upload a text-based PDF resume above to unlock all 5 analysis tabs.")
-        return
-
-    file_key = f"{uploaded_file.name}:{uploaded_file.size}"
-    if st.session_state.get("active_file_key") != file_key:
-        st.session_state["active_file_key"] = file_key
-        st.session_state.pop("analysis_result", None)
-        st.session_state.pop("job_match_result", None)
-        st.session_state.pop("ats_result", None)
-        st.session_state.pop("improvement_result", None)
-
-    extraction = _extract_uploaded_resume(uploaded_file)
-    if extraction is None:
-        return
-
-    meta_col1, meta_col2, meta_col3 = st.columns(3)
-    meta_col1.metric("Uploaded File", uploaded_file.name)
-    meta_col2.metric("Pages", extraction.page_count)
-    meta_col3.metric("Extracted Words", extraction.word_count)
-
-    with st.expander("Preview Extracted Resume Text", expanded=False):
-        st.text_area(
-            "Extracted text",
-            value=extraction.text,
-            height=200,
-            disabled=True,
-            label_visibility="collapsed",
+    if not uploaded_files:
+        st.session_state.pop("resumes", None)
+        st.session_state.pop("uploaded_file_keys", None)
+        st.session_state.pop("active_resume_key", None)
+        st.info(
+            f"Upload 1 to {MAX_UPLOADED_RESUMES} text-based PDF resume(s) above "
+            "to unlock all 5 analysis tabs."
         )
+        return
+
+    unique_files, duplicate_names = _deduplicate_uploaded_files(uploaded_files)
+    if duplicate_names:
+        st.warning(
+            "Skipped duplicate file(s): " + ", ".join(dict.fromkeys(duplicate_names))
+        )
+
+    if len(unique_files) > MAX_UPLOADED_RESUMES:
+        st.error(
+            f"You uploaded {len(unique_files)} unique resumes. "
+            f"Please upload at most {MAX_UPLOADED_RESUMES} resumes at a time; "
+            f"only the first {MAX_UPLOADED_RESUMES} will be loaded."
+        )
+        unique_files = unique_files[:MAX_UPLOADED_RESUMES]
+
+    file_keys = _sync_uploaded_resumes(unique_files)
+    valid_keys = _get_valid_resume_keys(file_keys)
+    active_key = _render_uploaded_resumes_overview(file_keys, valid_keys)
+    if active_key is None:
+        return
 
     tab_analysis, tab_job_match, tab_ats, tab_improve, tab_report = st.tabs(
         [
@@ -1231,19 +1597,19 @@ def main() -> None:
     )
 
     with tab_analysis:
-        _render_resume_analysis_tab(uploaded_file.name, extraction, ollama_ready)
+        _render_resume_analysis_tab(valid_keys, active_key, ollama_ready)
 
     with tab_job_match:
-        _render_job_matching_tab(uploaded_file.name, extraction, ollama_ready)
+        _render_job_matching_tab(valid_keys, active_key, ollama_ready)
 
     with tab_ats:
-        _render_ats_analysis_tab(uploaded_file.name, extraction, ollama_ready)
+        _render_ats_analysis_tab(valid_keys, active_key, ollama_ready)
 
     with tab_improve:
-        _render_improvement_tab(uploaded_file.name, extraction, ollama_ready)
+        _render_improvement_tab(valid_keys, active_key, ollama_ready)
 
     with tab_report:
-        _render_report_and_history_tab(uploaded_file.name, extraction)
+        _render_report_and_history_tab(valid_keys, active_key)
 
 
 if __name__ == "__main__":
